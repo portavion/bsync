@@ -1,0 +1,186 @@
+namespace bsync
+
+/// Errors returned by bsync operations.
+@derive(Eq, Show)
+pub enum SyncError {
+    InvalidPath { path: str, reason: str },
+    Io { detail: str },
+    Database { detail: str },
+    Cipher { detail: str },
+    Transport { status: u16, detail: str },
+    MassDelete { deleted_count: u64, tracked_count: u64 },
+    FileTooLarge { path: str, size: u64, limit: u64 },
+    Config { detail: str },
+    Protocol { detail: str },
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Normalizes a relative vault path to forward slashes and rejects empty, absolute,
+/// drive-prefixed, parent-escaping (`..`), NUL, or control-character paths.
+pub fn normalize_rel_path(path: str) -> str fails { SyncError } {
+    if path.is_empty() {
+        fail SyncError.InvalidPath { path: path.clone(), reason: "path is empty" }
+    }
+    let first: u8 = path.byte(0u64)
+    if first == 47u8 || first == 92u8 {
+        fail SyncError.InvalidPath { path: path.clone(), reason: "path must be relative" }
+    }
+    if path.len() >= 2u64 && path.byte(1u64) == 58u8 && is_ascii_alpha(first) {
+        fail SyncError.InvalidPath { path: path.clone(), reason: "Windows drive prefixes are not allowed" }
+    }
+    if path.len() >= 2u64 && path.byte(1u64) == 58u8 {
+        fail SyncError.InvalidPath { path: path.clone(), reason: "drive prefixes are not allowed" }
+    }
+
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == 0u8 || b < 32u8 || b == 127u8 {
+            fail SyncError.InvalidPath { path: path.clone(), reason: "control characters are not allowed" }
+        }
+        i += 1u64
+    }
+
+    let slashed: str = path.replace("\\", "/")
+    let raw_parts: Vec<str> = slashed.split("/")
+    let parts: Vec<str> = Vec.with_capacity(raw_parts.len())
+    for raw in raw_parts {
+        if raw.is_empty() || raw == "." {
+            continue
+        }
+        if raw == ".." {
+            fail SyncError.InvalidPath { path: path.clone(), reason: "parent directory components are not allowed" }
+        }
+        parts.push(raw.clone())
+    }
+
+    if parts.is_empty() {
+        fail SyncError.InvalidPath { path: path.clone(), reason: "path has no components" }
+    }
+
+    std.text.join(parts, "/")
+}
+
+/// Lowercases ASCII letters in `path` for case-insensitive collision checks across platforms.
+pub fn case_fold_path(path: str) -> str {
+    std.text.ascii_lower_str(path)
+}
+
+/// Returns the final path component after the last `/`.
+pub fn path_leaf(rel_path: str) -> str {
+    let parts: Vec<str> = rel_path.split("/")
+    if parts.is_empty() {
+        return rel_path.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+/// Matches a simple glob pattern supporting `*` (any sequence of characters) and `?` (single byte).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p_len: u64 = pattern.len()
+    let t_len: u64 = text.len()
+    let p: u64 = 0u64
+    let t: u64 = 0u64
+    let star_p: u64 = p_len + 1u64
+    let star_t: u64 = 0u64
+
+    while t < t_len {
+        if p < p_len && (pattern.byte(p) == 63u8 || pattern.byte(p) == text.byte(t)) {
+            p += 1u64
+            t += 1u64
+        } else if p < p_len && pattern.byte(p) == 42u8 {
+            star_p = p
+            star_t = t
+            p += 1u64
+        } else if star_p <= p_len {
+            p = star_p + 1u64
+            star_t += 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+
+    while p < p_len && pattern.byte(p) == 42u8 {
+        p += 1u64
+    }
+    p == p_len
+}
+
+priv fn matches_user_pattern(rel_path: str, parts: Vec<str>, leaf: str, raw_pattern: str) -> bool {
+    let pat: str = raw_pattern.trim().replace("\\", "/")
+    if pat.is_empty() || pat.starts_with("#") {
+        return false
+    }
+    let dir_only: bool = pat.ends_with("/")
+    let clean: str = if dir_only { pat[0u64..(pat.len() - 1u64)].clone() } else { pat }
+    if clean.is_empty() {
+        return false
+    }
+
+    if clean.contains("/") {
+        if glob_match(clean, rel_path) {
+            return true
+        }
+        let prefix: str = "$clean/"
+        if rel_path.starts_with(prefix) {
+            return true
+        }
+        return false
+    }
+
+    if !dir_only && glob_match(clean, leaf) {
+        return true
+    }
+    for seg in parts {
+        if glob_match(clean, seg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns whether `rel_path` should be excluded from syncing based on built-in safety rules
+/// and caller-provided `extra_ignores`.
+pub fn should_ignore(rel_path: str, extra_ignores: Vec<str>) -> bool {
+    let clean: str = rel_path.replace("\\", "/")
+    if clean.is_empty() {
+        return true
+    }
+    let parts: Vec<str> = clean.split("/")
+    let leaf: str = path_leaf(clean)
+
+    for seg in parts {
+        if seg == ".git" || seg == ".blood" || seg == ".bsync" || seg == ".DS_Store" || seg == "Thumbs.db" || seg == ".knode-sync.lock" {
+            return true
+        }
+    }
+
+    if leaf.len() > 4u64 && leaf.ends_with(".tmp") {
+        return true
+    }
+    if clean == ".fieldnotes/mcp-oauth.json" {
+        return true
+    }
+    if clean.starts_with(".obsidian/workspace") {
+        return true
+    }
+
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        if parts[i] == ".obsidian" && parts[i + 1u64].starts_with("workspace") {
+            return true
+        }
+        i += 1u64
+    }
+
+    for pat in extra_ignores {
+        if matches_user_pattern(clean, parts, leaf, pat) {
+            return true
+        }
+    }
+    false
+}

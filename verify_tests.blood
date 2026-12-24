@@ -1,0 +1,287 @@
+namespace bsync
+
+/// Finite-state model of a 2-device sync protocol with CAS revisions, 3-way merge,
+/// and conflict-copy preservation, exhaustively checked via `pkg/verify`.
+@derive(Copy, Eq, Hash, Show)
+priv struct SyncModelState {
+    // Bitmask of content contributions in the canonical server file (bit 0 = edit A, bit 1 = edit B, bit 2 = overlap marker)
+    srv_val: u8,
+    // Bitmask of contributions preserved in server conflict copies
+    srv_conflicts: u8,
+    srv_rev: u8,
+    srv_seq: u8,
+
+    // Device A state
+    a_val: u8,
+    a_conflicts: u8,
+    a_base_rev: u8,
+    a_seq: u8,
+    a_dirty: bool,
+    a_edited: bool,
+
+    // Device B state
+    b_val: u8,
+    b_conflicts: u8,
+    b_base_rev: u8,
+    b_seq: u8,
+    b_dirty: bool,
+    b_edited: bool,
+
+    // Whether the concurrent edits are overlapping (true -> conflict copy, false -> clean 3-way merge)
+    overlapping: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv enum SyncModelAct {
+    EditA,
+    EditB,
+    PullA,
+    PullB,
+    PushA,
+    PushB,
+}
+
+@derive(Copy)
+priv struct SyncProtocolModel {
+    overlapping: bool,
+}
+
+priv fn reconcile_local(local_val: u8, remote_val: u8, overlapping: bool) -> (u8, u8) {
+    if !overlapping {
+        // Disjoint edits: clean 3-way merge preserves both edit bits in canonical value
+        (local_val | remote_val, 0u8)
+    } else {
+        // Overlapping edits: remote stays canonical, local is preserved verbatim in conflict copy
+        (remote_val, local_val)
+    }
+}
+
+impl verify.Named<SyncModelAct> for SyncProtocolModel {
+    fn action_name(_m: SyncProtocolModel, a: SyncModelAct) -> str {
+        match a {
+            .EditA => "edit_a",
+            .EditB => "edit_b",
+            .PullA => "pull_a",
+            .PullB => "pull_b",
+            .PushA => "push_a",
+            .PushB => "push_b",
+        }
+    }
+}
+
+impl verify.Model<SyncModelState, SyncModelAct> for SyncProtocolModel {
+    fn init(m: SyncProtocolModel, mut out: Vec<SyncModelState>) {
+        out.push(SyncModelState {
+            srv_val: 0u8,
+            srv_conflicts: 0u8,
+            srv_rev: 1u8,
+            srv_seq: 1u8,
+            a_val: 0u8,
+            a_conflicts: 0u8,
+            a_base_rev: 1u8,
+            a_seq: 1u8,
+            a_dirty: false,
+            a_edited: false,
+            b_val: 0u8,
+            b_conflicts: 0u8,
+            b_base_rev: 1u8,
+            b_seq: 1u8,
+            b_dirty: false,
+            b_edited: false,
+            overlapping: m.overlapping,
+        })
+    }
+
+    fn actions(_m: SyncProtocolModel, s: SyncModelState, mut out: Vec<SyncModelAct>) {
+        if !s.a_edited {
+            out.push(.EditA)
+        }
+        if !s.b_edited {
+            out.push(.EditB)
+        }
+        if s.a_seq < s.srv_seq {
+            out.push(.PullA)
+        }
+        if s.b_seq < s.srv_seq {
+            out.push(.PullB)
+        }
+        if s.a_dirty || s.a_conflicts != s.srv_conflicts {
+            out.push(.PushA)
+        }
+        if s.b_dirty || s.b_conflicts != s.srv_conflicts {
+            out.push(.PushB)
+        }
+    }
+
+    fn step(_m: SyncProtocolModel, s: SyncModelState, a: SyncModelAct) -> Option<SyncModelState> {
+        let next: SyncModelState = s
+        match a {
+            .EditA => {
+                if s.a_edited { return .None }
+                next.a_val = s.a_val | 1u8
+                next.a_dirty = true
+                next.a_edited = true
+                .Some(next)
+            },
+            .EditB => {
+                if s.b_edited { return .None }
+                next.b_val = s.b_val | 2u8
+                next.b_dirty = true
+                next.b_edited = true
+                .Some(next)
+            },
+            .PullA => {
+                if s.a_seq >= s.srv_seq { return .None }
+                if !s.a_dirty {
+                    next.a_val = s.srv_val
+                    next.a_conflicts = s.a_conflicts | s.srv_conflicts
+                    next.a_base_rev = s.srv_rev
+                    next.a_seq = s.srv_seq
+                } else if s.a_base_rev == s.srv_rev {
+                    next.a_conflicts = s.a_conflicts | s.srv_conflicts
+                    next.a_seq = s.srv_seq
+                } else {
+                    let (merged, conflict_bits) = reconcile_local(s.a_val, s.srv_val, s.overlapping)
+                    next.a_val = merged
+                    next.a_conflicts = s.a_conflicts | s.srv_conflicts | conflict_bits
+                    next.a_base_rev = s.srv_rev
+                    next.a_seq = s.srv_seq
+                    next.a_dirty = merged != s.srv_val
+                }
+                .Some(next)
+            },
+            .PullB => {
+                if s.b_seq >= s.srv_seq { return .None }
+                if !s.b_dirty {
+                    next.b_val = s.srv_val
+                    next.b_conflicts = s.b_conflicts | s.srv_conflicts
+                    next.b_base_rev = s.srv_rev
+                    next.b_seq = s.srv_seq
+                } else if s.b_base_rev == s.srv_rev {
+                    next.b_conflicts = s.b_conflicts | s.srv_conflicts
+                    next.b_seq = s.srv_seq
+                } else {
+                    let (merged, conflict_bits) = reconcile_local(s.b_val, s.srv_val, s.overlapping)
+                    next.b_val = merged
+                    next.b_conflicts = s.b_conflicts | s.srv_conflicts | conflict_bits
+                    next.b_base_rev = s.srv_rev
+                    next.b_seq = s.srv_seq
+                    next.b_dirty = merged != s.srv_val
+                }
+                .Some(next)
+            },
+            .PushA => {
+                if !s.a_dirty && s.a_conflicts == s.srv_conflicts { return .None }
+                // Push any pending conflict copy first
+                if (s.a_conflicts & (~s.srv_conflicts)) != 0u8 {
+                    next.srv_conflicts = s.srv_conflicts | s.a_conflicts
+                    next.srv_seq = s.srv_seq + 1u8
+                    if s.a_seq == s.srv_seq {
+                        next.a_seq = next.srv_seq
+                    }
+                    return .Some(next)
+                }
+                if !s.a_dirty { return .None }
+                // CAS check on expected_rev == srv_rev
+                if s.a_base_rev == s.srv_rev {
+                    next.srv_val = s.a_val
+                    next.srv_rev = s.srv_rev + 1u8
+                    next.srv_seq = s.srv_seq + 1u8
+                    next.a_base_rev = next.srv_rev
+                    if s.a_seq == s.srv_seq {
+                        next.a_seq = next.srv_seq
+                    }
+                    next.a_dirty = false
+                    .Some(next)
+                } else {
+                    // 409 Conflict -> pull & reconcile against srv_val
+                    let (merged, conflict_bits) = reconcile_local(s.a_val, s.srv_val, s.overlapping)
+                    next.a_val = merged
+                    next.a_conflicts = s.a_conflicts | s.srv_conflicts | conflict_bits
+                    next.a_base_rev = s.srv_rev
+                    next.a_seq = s.srv_seq
+                    next.a_dirty = merged != s.srv_val
+                    .Some(next)
+                }
+            },
+            .PushB => {
+                if !s.b_dirty && s.b_conflicts == s.srv_conflicts { return .None }
+                if (s.b_conflicts & (~s.srv_conflicts)) != 0u8 {
+                    next.srv_conflicts = s.srv_conflicts | s.b_conflicts
+                    next.srv_seq = s.srv_seq + 1u8
+                    if s.b_seq == s.srv_seq {
+                        next.b_seq = next.srv_seq
+                    }
+                    return .Some(next)
+                }
+                if !s.b_dirty { return .None }
+                if s.b_base_rev == s.srv_rev {
+                    next.srv_val = s.b_val
+                    next.srv_rev = s.srv_rev + 1u8
+                    next.srv_seq = s.srv_seq + 1u8
+                    next.b_base_rev = next.srv_rev
+                    if s.b_seq == s.srv_seq {
+                        next.b_seq = next.srv_seq
+                    }
+                    next.b_dirty = false
+                    .Some(next)
+                } else {
+                    let (merged, conflict_bits) = reconcile_local(s.b_val, s.srv_val, s.overlapping)
+                    next.b_val = merged
+                    next.b_conflicts = s.b_conflicts | s.srv_conflicts | conflict_bits
+                    next.b_base_rev = s.srv_rev
+                    next.b_seq = s.srv_seq
+                    next.b_dirty = merged != s.srv_val
+                    .Some(next)
+                }
+            },
+        }
+    }
+
+    fn check(_m: SyncProtocolModel, s: SyncModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: monotonic bounds (device cursors and revs never exceed server)
+        if s.srv_rev > s.srv_seq || s.a_base_rev > s.srv_rev || s.b_base_rev > s.srv_rev || s.a_seq > s.srv_seq || s.b_seq > s.srv_seq {
+            broken.push(verify.FailureId.invariant("monotonic_rev", .Custom("cursor_or_rev_exceeded_server")))
+        }
+
+        // Invariant 2: no silent data loss across the system
+        let total_preserved: u8 = s.srv_val | s.srv_conflicts | s.a_val | s.a_conflicts | s.b_val | s.b_conflicts
+        if s.a_edited && (total_preserved & 1u8) == 0u8 {
+            broken.push(verify.FailureId.invariant("no_silent_data_loss", .Custom("edit_a_lost")))
+        }
+        if s.b_edited && (total_preserved & 2u8) == 0u8 {
+            broken.push(verify.FailureId.invariant("no_silent_data_loss", .Custom("edit_b_lost")))
+        }
+
+        // Invariant 3: quiescent convergence (once both devices finish syncing, state is identical and lossless)
+        let quiescent: bool = !s.a_dirty && !s.b_dirty
+            && s.a_seq == s.srv_seq && s.b_seq == s.srv_seq
+            && s.a_conflicts == s.srv_conflicts && s.b_conflicts == s.srv_conflicts
+        if quiescent {
+            if s.a_val != s.b_val || s.a_val != s.srv_val || s.a_conflicts != s.b_conflicts {
+                broken.push(verify.FailureId.invariant("convergence", .Custom("devices_diverged")))
+            }
+            let converged_bits: u8 = s.a_val | s.a_conflicts
+            if s.a_edited && (converged_bits & 1u8) == 0u8 {
+                broken.push(verify.FailureId.invariant("convergence_lossless", .Custom("edit_a_missing_at_convergence")))
+            }
+            if s.b_edited && (converged_bits & 2u8) == 0u8 {
+                broken.push(verify.FailureId.invariant("convergence_lossless", .Custom("edit_b_missing_at_convergence")))
+            }
+        }
+    }
+}
+
+test "verify model check proves convergence and zero data loss for disjoint merges" {
+    let sp = verify.spec<SyncProtocolModel, SyncModelState, SyncModelAct>(SyncProtocolModel { overlapping: false })
+    let space = sp.explore(verify.ExploreOptions { name: "bsync_disjoint_merge", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+}
+
+test "verify model check proves convergence and zero data loss for overlapping conflicts" {
+    let sp = verify.spec<SyncProtocolModel, SyncModelState, SyncModelAct>(SyncProtocolModel { overlapping: true })
+    let space = sp.explore(verify.ExploreOptions { name: "bsync_overlapping_conflict", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+}

@@ -1,0 +1,674 @@
+namespace bsync
+
+priv layer XorTestCipher(key: u8): SyncCipher {
+    fn seal(data: [u8]) -> Vec<u8> fails { SyncError } {
+        let out: Vec<u8> = Vec.with_capacity(data.len)
+        let i: u64 = 0u64
+        while i < data.len {
+            out.push(data[i] ^ key)
+            i += 1u64
+        }
+        out
+    }
+
+    fn open(data: [u8]) -> Vec<u8> fails { SyncError } {
+        let out: Vec<u8> = Vec.with_capacity(data.len)
+        let i: u64 = 0u64
+        while i < data.len {
+            out.push(data[i] ^ key)
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv fn new_mem_server() -> std.sync.Shared<std.sync.Mutex<MemServer>> {
+    std.sync.Shared.new_mutex<MemServer>(MemServer {})
+}
+
+priv fn release_mem_server(move s: std.sync.Shared<std.sync.Mutex<MemServer>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn mem_set_online(s: view std.sync.Shared<std.sync.Mutex<MemServer>>, online: bool) {
+    std.sync.Shared.with_mutex(s, { mut srv =>
+        srv.online = online
+    })
+}
+
+priv fn mem_set_pruned_before(s: view std.sync.Shared<std.sync.Mutex<MemServer>>, vault_id: str, pruned_before_seq: u64) {
+    std.sync.Shared.with_mutex(s, { mut srv =>
+        let v: MemVault = match srv.vaults.remove(vault_id) {
+            .Some(existing) => existing,
+            .None => MemVault {},
+        }
+        v.pruned_before_seq = pruned_before_seq
+        srv.vaults.insert(vault_id.clone(), move v)
+    })
+}
+
+priv fn mem_latest_seq(s: view std.sync.Shared<std.sync.Mutex<MemServer>>, vault_id: str) -> u64 {
+    std.sync.Shared.with_mutex(s, { mut srv =>
+        match srv.vaults.get_view(vault_id) {
+            .Some(v) => v.latest_seq,
+            .None => 0u64,
+        }
+    })
+}
+
+priv fn mem_raw_blob(s: view std.sync.Shared<std.sync.Mutex<MemServer>>, vault_id: str, hash_hex: str) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex(s, { mut srv =>
+        match srv.vaults.get_view(vault_id) {
+            .Some(v) => v.blobs.lookup(hash_hex),
+            .None => .None,
+        }
+    })
+}
+
+priv fn make_dev_cfg(folder: str, device_id: str, device_name: str) -> SyncConfig {
+    SyncConfig {
+        folder: folder.clone(),
+        server_url: "http://mem",
+        vault_id: "vault-main",
+        device_id: device_id.clone(),
+        device_name: device_name.clone(),
+    }
+}
+
+priv fn write_rel_text(folder: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs: str = std.path.join(folder, rel)
+    if (try std.path.parent(abs)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.Fs.write(abs, std.bytes.of_str(content))?
+}
+
+priv fn write_rel_bytes(folder: str, rel: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let abs: str = std.path.join(folder, rel)
+    if (try std.path.parent(abs)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.Fs.write(abs, bytes)?
+}
+
+priv fn read_rel_text(folder: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(folder, rel))?
+}
+
+priv fn list_all_rel_paths(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = if prefix.is_empty() { root.clone() } else { std.path.join(root, prefix) }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for e in entries {
+        let rel: str = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if should_ignore(rel, []) {
+            continue
+        }
+        match e.kind {
+            .Dir => list_all_rel_paths(root, rel, mut out)?,
+            .File => out.push(rel),
+            _ => (),
+        }
+    }
+}
+
+test "normalize_rel_path accepts valid paths and rejects unsafe paths" {
+    assert normalize_rel_path("notes/a.md")? == "notes/a.md"
+    assert normalize_rel_path("./notes/a.md")? == "notes/a.md"
+    assert normalize_rel_path("notes//sub/./a.md")? == "notes/sub/a.md"
+    assert normalize_rel_path("notes\\sub\\a.md")? == "notes/sub/a.md"
+    assert normalize_rel_path("notes/")? == "notes"
+
+    let bad: Vec<str> = [
+        "",
+        "/etc/passwd",
+        "\\server\\share",
+        "C:/vault/a.md",
+        "d:\\vault\\a.md",
+        "../a.md",
+        "notes/../../a.md",
+        "notes/..",
+        ".",
+        "./",
+        "notes/\n/a.md",
+        "notes/\t/a.md",
+    ]
+    for p in bad {
+        let r: Result<str, SyncError> = try normalize_rel_path(p)
+        assert r.is_err()
+    }
+
+    let with_nul_bytes: Vec<u8> = [97u8, 47u8, 0u8, 98u8]
+    let with_nul: str = std.text.from_utf8(with_nul_bytes)?
+    let nul_res: Result<str, SyncError> = try normalize_rel_path(with_nul)
+    assert nul_res.is_err()
+}
+
+test "should_ignore covers built-in patterns and extra ignores" {
+    assert should_ignore(".git/HEAD", [])
+    assert should_ignore("sub/.git/config", [])
+    assert should_ignore(".blood/cache.db", [])
+    assert should_ignore(".bsync/state.db", [])
+    assert should_ignore(".obsidian/workspace.json", [])
+    assert should_ignore(".obsidian/workspace-mobile.json", [])
+    assert should_ignore(".fieldnotes/mcp-oauth.json", [])
+    assert should_ignore(".knode-sync.lock", [])
+    assert should_ignore("notes/draft.tmp", [])
+    assert should_ignore(".DS_Store", [])
+    assert should_ignore("assets/Thumbs.db", [])
+
+    assert !should_ignore("notes/daily.md", [])
+    assert !should_ignore(".obsidian/app.json", [])
+    assert !should_ignore(".fieldnotes/settings.toml", [])
+
+    let extra: Vec<str> = ["*.bak", "private/", "drafts/*.md"]
+    assert should_ignore("notes/a.bak", extra)
+    assert should_ignore("private/secret.md", extra)
+    assert should_ignore("drafts/todo.md", extra)
+    assert !should_ignore("notes/todo.md", extra)
+}
+
+test "merge_text cleanly merges disjoint edits and preserves conflicts without markers" {
+    let base: str = "line1\nline2\nline3\nline4\nline5\n"
+    let local: str = "LINE1\nline2\nline3\nline4\nline5\n"
+    let remote: str = "line1\nline2\nline3\nline4\nLINE5\n"
+
+    match merge_text(base, local, remote) {
+        .Clean(merged) => {
+            assert merged == "LINE1\nline2\nline3\nline4\nLINE5\n"
+        },
+        .Conflict { .. } => assert false,
+    }
+
+    // Identical edits on both sides merge cleanly
+    let same_edit: str = "line1\nBOTH\nline3\nline4\nline5\n"
+    assert merge_text(base, same_edit, same_edit) == MergeOutcome.Clean(same_edit)
+
+    // Overlapping edits conflict cleanly without <<< markers and never lose data
+    let c_local: str = "line1\nLOCAL\nline3\nline4\nline5\n"
+    let c_remote: str = "line1\nREMOTE\nline3\nline4\nline5\n"
+    match merge_text(base, c_local, c_remote) {
+        .Clean(_) => assert false,
+        .Conflict { merged, conflict_copy } => {
+            assert merged == c_remote
+            assert conflict_copy == c_local
+            assert !merged.contains("<<<<<<<")
+        },
+    }
+}
+
+test "conflict_path formats deterministic names and classifies text vs binary" {
+    assert conflict_path("dir/note.md", "laptop", "20261224-114500") == "dir/note.conflict-laptop-20261224-114500.md"
+    assert conflict_path("note.md", "MacBook Pro", "2026-12-24T11:45:00Z") == "note.conflict-MacBook-Pro-2026-12-24T11-45-00Z.md"
+    assert conflict_path("LICENSE", "dev1", "20261224-114500") == "LICENSE.conflict-dev1-20261224-114500"
+    assert conflict_path("dir/.env", "dev1", "20261224-114500") == "dir/.env.conflict-dev1-20261224-114500"
+    assert is_conflict_path("dir/note.conflict-laptop-20261224-114500.md")
+    assert !is_conflict_path("dir/note.md")
+
+    let plain: Vec<u8> = std.bytes.of_str("hello\nworld\n")
+    let with_nul: Vec<u8> = [104u8, 0u8, 105u8]
+    let bad_utf8: Vec<u8> = [255u8, 254u8]
+    assert is_plain_text("note.md", plain.view_of())
+    assert !is_plain_text("note.md", with_nul.view_of())
+    assert !is_plain_text("note.md", bad_utf8.view_of())
+    assert !is_plain_text("board.canvas", plain.view_of())
+    assert !is_plain_text("data.json", plain.view_of())
+    assert !is_plain_text("photo.bin", plain.view_of())
+}
+
+test "protocol blake3, base64, and json roundtrips" {
+    let empty: Vec<u8> = []
+    assert blake3_hex(empty.view_of()) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert is_valid_hash_hex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+    assert !is_valid_hash_hex("not-a-hash")
+
+    let samples: Vec<Vec<u8>> = [
+        [],
+        [1u8],
+        [1u8, 2u8],
+        [1u8, 2u8, 3u8],
+        [0u8, 255u8, 128u8, 64u8, 42u8],
+    ]
+    for s in samples {
+        let enc: str = base64_encode(s.view_of())
+        let dec: Vec<u8> = base64_decode(enc)?
+        assert dec == s
+    }
+
+    let bad_b64: Result<Vec<u8>, SyncError> = try base64_decode("abc")
+    assert bad_b64.is_err()
+
+    let meta: EntryMeta = EntryMeta {
+        path: "notes/hello.md",
+        size: 12u64,
+        mtime_ns: 99u64,
+        hash_hex: blake3_hex(std.bytes.of_str("hello world\n").view_of()),
+        deleted: false,
+        rename_from: .Some("notes/old.md"),
+    }
+    let meta_b64: str = encode_entry_meta_b64(meta)
+    assert decode_entry_meta_b64(meta_b64)? == meta
+
+    let summary: SyncSummary = SyncSummary { pulled: 2u64, pushed: 3u64, merged: 1u64, conflicts: 0u64, deleted: 1u64, latest_seq: 5u64 }
+    assert std.json.decode<SyncSummary>(std.json.encode(summary))? == summary
+}
+
+test "sqlite client and server state persistence and CAS conflict" {
+    provide { std.sys.MemFs() } {
+        let client_path: str = "/client/.bsync/state.db"
+        let base_bytes: Vec<u8> = std.bytes.of_str("base text")
+        {
+            let db: bsqlite.Database = open_client_db(client_path)?
+            defer bsqlite.Database.close(move db)
+            write_client_meta(mut db, ClientMeta { last_seq: 7u64, vault_id: "v1", device_id: "devA", last_error: .None })?
+            upsert_tracked_file(mut db, TrackedFile {
+                file_id: "f1",
+                path: "a.md",
+                rev: 2u64,
+                hash_hex: blake3_hex(base_bytes.view_of()),
+                size: base_bytes.len(),
+                mtime_ns: 100u64,
+                deleted: false,
+                base_content: base_bytes.clone(),
+            })?
+        }
+
+        let db2: bsqlite.Database = open_client_db(client_path)?
+        defer bsqlite.Database.close(move db2)
+        let meta: ClientMeta = read_client_meta(mut db2)?
+        assert meta.last_seq == 7u64
+        assert meta.vault_id == "v1"
+        assert meta.device_id == "devA"
+        let files: Vec<TrackedFile> = load_tracked_files(mut db2)?
+        assert files.len() == 1u64
+        assert files[0u64].file_id == "f1"
+        assert files[0u64].base_content == base_bytes
+
+        // Server DB CAS test
+        let srv_db: bsqlite.Database = open_server_db("/server/server.db")?
+        defer bsqlite.Database.close(move srv_db)
+        let body: Vec<u8> = std.bytes.of_str("v1 content")
+        let h1: str = blake3_hex(body.view_of())
+        let req1: CommitRequest = CommitRequest {
+            file_id: "f1",
+            expected_rev: 0u64,
+            device_id: "devA",
+            path: "a.md",
+            size: body.len(),
+            mtime_ns: 10u64,
+            hash_hex: h1.clone(),
+            deleted: false,
+            rename_from: .None,
+            content_b64: base64_encode(body.view_of()),
+        }
+        let c1: CommitOutcome = server_commit_revision(mut srv_db, "v1", req1, 1000i64)?
+        assert c1 == CommitOutcome.Committed(CommitResponse { seq: 1u64, file_id: "f1", rev: 1u64 })
+
+        let c2: CommitOutcome = server_commit_revision(mut srv_db, "v1", req1, 1001i64)?
+        assert c2 is .Conflict(_)
+        let got_blob: Option<Vec<u8>> = server_get_blob(mut srv_db, "v1", h1)?
+        assert got_blob == .Some(body)
+    }
+}
+
+test "multi-device disjoint files and clean 3-way text merge convergence" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let srv: std.sync.Shared<std.sync.Mutex<MemServer>> = new_mem_server()
+        defer release_mem_server(move srv)
+
+        let cfg_a: SyncConfig = make_dev_cfg("/devA", "dev-a", "laptop")
+        let cfg_b: SyncConfig = make_dev_cfg("/devB", "dev-b", "desktop")
+
+        // 1. Disjoint file creation on A and B
+        write_rel_text("/devA", "shared.md", "h1\nline2\nline3\nline4\nline5\n")?
+        write_rel_text("/devA", "only_a.md", "from A\n")?
+        write_rel_text("/devB", "only_b.md", "from B\n")?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let s1: SyncSummary = sync_once(cfg_a)?
+            assert s1.pushed == 2u64
+            let s2: SyncSummary = sync_once(cfg_b)?
+            assert s2.pulled == 2u64
+            assert s2.pushed == 1u64
+            let s3: SyncSummary = sync_once(cfg_a)?
+            assert s3.pulled == 1u64
+        }
+
+        assert read_rel_text("/devA", "only_b.md")? == "from B\n"
+        assert read_rel_text("/devB", "only_a.md")? == "from A\n"
+        assert read_rel_text("/devB", "shared.md")? == "h1\nline2\nline3\nline4\nline5\n"
+
+        // 2. Concurrent edits to disjoint lines of shared.md -> clean 3-way merge!
+        write_rel_text("/devA", "shared.md", "H1_BY_A\nline2\nline3\nline4\nline5\n")?
+        write_rel_text("/devB", "shared.md", "h1\nline2\nline3\nline4\nLINE5_BY_B\n")?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let sa: SyncSummary = sync_once(cfg_a)?
+            assert sa.pushed == 1u64
+            let sb: SyncSummary = sync_once(cfg_b)?
+            assert sb.merged == 1u64
+            assert sb.conflicts == 0u64
+            assert sb.pushed == 1u64
+            let sa2: SyncSummary = sync_once(cfg_a)?
+            assert sa2.pulled == 1u64
+        }
+
+        let expected: str = "H1_BY_A\nline2\nline3\nline4\nLINE5_BY_B\n"
+        assert read_rel_text("/devA", "shared.md")? == expected
+        assert read_rel_text("/devB", "shared.md")? == expected
+    }
+}
+
+test "multi-device overlapping text conflict and binary conflict preserve zero lost bytes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let srv: std.sync.Shared<std.sync.Mutex<MemServer>> = new_mem_server()
+        defer release_mem_server(move srv)
+
+        let cfg_a: SyncConfig = make_dev_cfg("/devA", "dev-a", "laptop")
+        let cfg_b: SyncConfig = make_dev_cfg("/devB", "dev-b", "desktop")
+
+        write_rel_text("/devA", "notes/plan.md", "alpha\nbeta\ngamma\n")?
+        write_rel_bytes("/devA", "img/icon.bin", [1u8, 2u8, 3u8, 4u8])?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+            let _ = sync_once(cfg_b)?
+        }
+
+        // Concurrent conflicting edits to same line AND to binary file
+        write_rel_text("/devA", "notes/plan.md", "alpha\nFROM_A\ngamma\n")?
+        write_rel_text("/devB", "notes/plan.md", "alpha\nFROM_B\ngamma\n")?
+
+        write_rel_bytes("/devA", "img/icon.bin", [10u8, 20u8, 30u8])?
+        write_rel_bytes("/devB", "img/icon.bin", [99u8, 88u8, 77u8, 66u8])?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+            let sb: SyncSummary = sync_once(cfg_b)?
+            assert sb.conflicts == 2u64
+            let _ = sync_once(cfg_a)?
+        }
+
+        // Both devices converge to identical canonical files AND both have the conflict copies!
+        assert read_rel_text("/devA", "notes/plan.md")? == "alpha\nFROM_A\ngamma\n"
+        assert read_rel_text("/devB", "notes/plan.md")? == "alpha\nFROM_A\ngamma\n"
+
+        let paths_a: Vec<str> = Vec.new()
+        let paths_b: Vec<str> = Vec.new()
+        list_all_rel_paths("/devA", "", mut paths_a)?
+        list_all_rel_paths("/devB", "", mut paths_b)?
+        paths_a.sort()
+        paths_b.sort()
+        assert paths_a == paths_b
+        assert paths_a.len() == 4u64
+
+        // Verify local B bytes were preserved verbatim in conflict copies on BOTH devices
+        let found_md_conflict: bool = false
+        let found_bin_conflict: bool = false
+        for p in paths_a {
+            if is_conflict_path(p) && p.ends_with(".md") {
+                assert read_rel_text("/devA", p)? == "alpha\nFROM_B\ngamma\n"
+                found_md_conflict = true
+            }
+            if is_conflict_path(p) && p.ends_with(".bin") {
+                let got: Vec<u8> = std.sys.Fs.read(std.path.join("/devA", p))?
+                assert got == [99u8, 88u8, 77u8, 66u8]
+                found_bin_conflict = true
+            }
+        }
+        assert found_md_conflict
+        assert found_bin_conflict
+
+        let st_a: SyncStatus = read_status(cfg_a)
+        assert st_a.connected
+        assert st_a.pending_conflicts == 2u64
+        assert st_a.tracked_files == 4u64
+    }
+}
+
+test "multi-device rename, case-only rename, delete, edit-vs-delete, and offline reconnect" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let srv: std.sync.Shared<std.sync.Mutex<MemServer>> = new_mem_server()
+        defer release_mem_server(move srv)
+
+        let cfg_a: SyncConfig = make_dev_cfg("/devA", "dev-a", "laptop")
+        let cfg_b: SyncConfig = make_dev_cfg("/devB", "dev-b", "desktop")
+
+        write_rel_text("/devA", "OldName.md", "same content\n")?
+        write_rel_text("/devA", "delete_me.md", "bye\n")?
+        write_rel_text("/devA", "resurrect.md", "initial\n")?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+            let _ = sync_once(cfg_b)?
+        }
+
+        // Rename OldName.md -> Renamed.md on A, delete delete_me.md on A
+        std.sys.Fs.rename("/devA/OldName.md", "/devA/Renamed.md")?
+        std.sys.Fs.remove("/devA/delete_me.md")?
+        // Delete resurrect.md on A while B edits it (Edit must win!)
+        std.sys.Fs.remove("/devA/resurrect.md")?
+        write_rel_text("/devB", "resurrect.md", "edited on B\n")?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+            let _ = sync_once(cfg_b)?
+            let _ = sync_once(cfg_a)?
+        }
+
+        assert !std.sys.Fs.exists("/devB/OldName.md")?
+        assert read_rel_text("/devB", "Renamed.md")? == "same content\n"
+        assert !std.sys.Fs.exists("/devB/delete_me.md")?
+        assert read_rel_text("/devA", "resurrect.md")? == "edited on B\n"
+        assert read_rel_text("/devB", "resurrect.md")? == "edited on B\n"
+
+        // Case-only rename on A: Renamed.md -> renamed.md
+        std.sys.Fs.rename("/devA/Renamed.md", "/devA/renamed.md")?
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+            let _ = sync_once(cfg_b)?
+        }
+        assert read_rel_text("/devB", "renamed.md")? == "same content\n"
+
+        // Offline reconnect: server goes offline while B tries to sync, then comes back online
+        mem_set_online(srv, false)
+        write_rel_text("/devB", "offline_note.md", "written offline\n")?
+        provide { MemTransport(srv), PlaintextCipher } {
+            let r: Result<SyncSummary, SyncError> = try sync_once(cfg_b)
+            assert r.is_err()
+        }
+        let err_status: SyncStatus = read_status(cfg_b)
+        assert err_status.last_error.is_some()
+
+        mem_set_online(srv, true)
+        write_rel_text("/devA", "online_note.md", "written while B offline\n")?
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+            let _ = sync_once(cfg_b)?
+            let _ = sync_once(cfg_a)?
+        }
+
+        assert read_rel_text("/devA", "offline_note.md")? == "written offline\n"
+        assert read_rel_text("/devB", "online_note.md")? == "written while B offline\n"
+        let ok_status: SyncStatus = read_status(cfg_b)
+        assert ok_status.last_error.is_none()
+        assert ok_status.connected
+    }
+}
+
+test "mass-delete guard aborts sync and protects server data" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let srv: std.sync.Shared<std.sync.Mutex<MemServer>> = new_mem_server()
+        defer release_mem_server(move srv)
+
+        let cfg: SyncConfig = SyncConfig {
+            folder: "/vault",
+            server_url: "http://mem",
+            vault_id: "v1",
+            device_id: "dev-a",
+            device_name: "laptop",
+            mass_delete_ratio: 0.5,
+            mass_delete_min_files: 4u64,
+        }
+
+        write_rel_text("/vault", "f1.md", "1")?
+        write_rel_text("/vault", "f2.md", "2")?
+        write_rel_text("/vault", "f3.md", "3")?
+        write_rel_text("/vault", "f4.md", "4")?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let s: SyncSummary = sync_once(cfg)?
+            assert s.pushed == 4u64
+        }
+
+        // Delete 3 of 4 files (75% >= 50%) -> must fail with MassDelete!
+        std.sys.Fs.remove("/vault/f1.md")?
+        std.sys.Fs.remove("/vault/f2.md")?
+        std.sys.Fs.remove("/vault/f3.md")?
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let res: Result<SyncSummary, SyncError> = try sync_once(cfg)
+            match res {
+                .Err(.MassDelete { deleted_count, tracked_count }) => {
+                    assert deleted_count == 3u64
+                    assert tracked_count == 4u64
+                },
+                _ => assert false,
+            }
+        }
+        assert mem_latest_seq(srv, "v1") == 4u64
+    }
+}
+
+test "custom SyncCipher seals server blobs while syncing plaintext cleanly across devices" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let srv: std.sync.Shared<std.sync.Mutex<MemServer>> = new_mem_server()
+        defer release_mem_server(move srv)
+
+        let cfg_a: SyncConfig = make_dev_cfg("/encA", "dev-a", "laptop")
+        let cfg_b: SyncConfig = make_dev_cfg("/encB", "dev-b", "desktop")
+
+        let secret_text: str = "top secret journal entry\n"
+        write_rel_text("/encA", "secret.md", secret_text)?
+        let plain_bytes: Vec<u8> = std.bytes.of_str(secret_text)
+        let h: str = blake3_hex(plain_bytes.view_of())
+
+        provide { MemTransport(srv), XorTestCipher(90u8) } {
+            let _ = sync_once(cfg_a)?
+            let _ = sync_once(cfg_b)?
+        }
+
+        let stored_opt: Option<Vec<u8>> = mem_raw_blob(srv, "vault-main", h)
+        let .Some(stored) = stored_opt else { assert false; return () }
+        assert stored != plain_bytes
+        assert read_rel_text("/encB", "secret.md")? == secret_text
+    }
+}
+
+test "pruned cursor triggers snapshot resync cleanly" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let srv: std.sync.Shared<std.sync.Mutex<MemServer>> = new_mem_server()
+        defer release_mem_server(move srv)
+
+        let cfg_a: SyncConfig = make_dev_cfg("/snapA", "dev-a", "laptop")
+        let cfg_b: SyncConfig = make_dev_cfg("/snapB", "dev-b", "desktop")
+
+        write_rel_text("/snapA", "a.md", "v1\n")?
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+        }
+        write_rel_text("/snapA", "a.md", "v2\n")?
+        write_rel_text("/snapA", "b.md", "hello\n")?
+        provide { MemTransport(srv), PlaintextCipher } {
+            let _ = sync_once(cfg_a)?
+        }
+
+        // Simulate server history pruning past B's cursor (0)
+        mem_set_pruned_before(srv, "vault-main", 2u64)
+
+        provide { MemTransport(srv), PlaintextCipher } {
+            let sb: SyncSummary = sync_once(cfg_b)?
+            assert sb.latest_seq == 3u64
+        }
+        assert read_rel_text("/snapB", "a.md")? == "v2\n"
+        assert read_rel_text("/snapB", "b.md")? == "hello\n"
+    }
+}
+
+test "HTTP server app and HttpTransport full sync over http.Call.Loopback" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, SyncServerApp("/srvdata", .Some("s3cr3t")) } {
+        // Health endpoint is public
+        let h_resp: http.Response = http.call(.Get, "/v1/health")
+        assert h_resp.status == 200u16
+
+        // Vault endpoint rejects missing/wrong bearer token
+        let unauth: http.Response = http.call(.Get, "/v1/vaults/v1/info")
+        assert unauth.status == 401u16
+        let wrong_tok: http.Response = http.call(.Get, "/v1/vaults/v1/info", "Authorization: Bearer nope\r\n")
+        assert wrong_tok.status == 401u16
+
+        // Invalid blob hash rejected with 400
+        let bad_blob: http.Response = http.call(.Get, "/v1/vaults/v1/blobs/not-hex", "Authorization: Bearer s3cr3t\r\n")
+        assert bad_blob.status == 400u16
+
+        // Full two-device sync over HttpTransport + http.Call.Loopback + SyncServerApp + bsqlite!
+        let cfg_a: SyncConfig = SyncConfig {
+            folder: "/httpA",
+            server_url: "http://local",
+            vault_id: "v1",
+            device_id: "dev-a",
+            device_name: "laptop",
+            bearer_token: .Some("s3cr3t"),
+        }
+        let cfg_b: SyncConfig = SyncConfig {
+            folder: "/httpB",
+            server_url: "http://local",
+            vault_id: "v1",
+            device_id: "dev-b",
+            device_name: "desktop",
+            bearer_token: .Some("s3cr3t"),
+        }
+
+        write_rel_text("/httpA", "notes/hello.md", "line1\nline2\nline3\n")?
+
+        provide { http.Call.Loopback, HttpTransport("http://local", .Some("s3cr3t")), PlaintextCipher } {
+            let sa: SyncSummary = sync_once(cfg_a)?
+            assert sa.pushed == 1u64
+            let sb: SyncSummary = sync_once(cfg_b)?
+            assert sb.pulled == 1u64
+            assert read_rel_text("/httpB", "notes/hello.md")? == "line1\nline2\nline3\n"
+
+            // Concurrent disjoint edits over HTTP -> clean merge!
+            write_rel_text("/httpA", "notes/hello.md", "A1\nline2\nline3\n")?
+            write_rel_text("/httpB", "notes/hello.md", "line1\nline2\nB3\n")?
+
+            let _ = sync_once(cfg_a)?
+            let sb2: SyncSummary = sync_once(cfg_b)?
+            assert sb2.merged == 1u64
+            let _ = sync_once(cfg_a)?
+
+            assert read_rel_text("/httpA", "notes/hello.md")? == "A1\nline2\nB3\n"
+            assert read_rel_text("/httpB", "notes/hello.md")? == "A1\nline2\nB3\n"
+        }
+    }
+}
+
+test "config save and load roundtrip" {
+    provide { std.sys.MemFs() } {
+        let cfg: SyncConfig = SyncConfig {
+            folder: "/my-vault",
+            server_url: "http://100.64.0.1:8787",
+            vault_id: "main",
+            device_id: "abc123",
+            device_name: "workstation",
+            bearer_token: .Some("tok-xyz"),
+        }
+        let path: str = default_config_path("/my-vault")
+        save_config(path, cfg)?
+        let loaded: SyncConfig = load_config(path)?
+        assert loaded == cfg
+    }
+}

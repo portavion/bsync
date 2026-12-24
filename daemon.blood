@@ -1,0 +1,219 @@
+namespace bsync
+
+priv fn build_watch_ignores(extra_ignores: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        ".git",
+        ".blood",
+        ".bsync",
+        ".DS_Store",
+        "Thumbs.db",
+        ".knode-sync.lock",
+        "*.tmp",
+    ]
+    for pat in extra_ignores {
+        out.push(pat.clone())
+    }
+    out
+}
+
+priv fn run_sync_step(config: SyncConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SyncTransport, SyncCipher } {
+    try {
+        let s: SyncSummary = sync_once(config)?
+        if s.pulled > 0u64 || s.pushed > 0u64 || s.conflicts > 0u64 || s.deleted > 0u64 {
+            std.sys.Stdio.eprintln("bsync daemon: synced seq=${s.latest_seq} pulled=${s.pulled} pushed=${s.pushed} merged=${s.merged} conflicts=${s.conflicts} deleted=${s.deleted}")
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bsync daemon: sync error: $e")
+        }
+    }
+}
+
+priv fn run_daemon_linux(
+    config: SyncConfig,
+    max_cycles: Option<u64>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SyncTransport, SyncCipher } {
+    let wcfg: watch.Config = watch.Config {
+        ignore: build_watch_ignores(config.extra_ignores),
+        coalesce_ms: if config.debounce_ms == 0u64 { 250u64 } else { config.debounce_ms },
+        gitignore: false,
+    }
+    let core: watch.Core = watch.Core.new(move wcfg)
+    let lw_res: Result<watch.LinuxWatch, std.sys.IoError> = try watch.LinuxWatch.open()
+    let lw: watch.LinuxWatch = match move lw_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bsync daemon: failed to open linux watcher: $e")
+            return 1u8
+        },
+    }
+    defer lw.close()
+
+    let _root: Option<u32> = lw.attach(mut core, config.folder)
+    let poll_ms: u64 = if config.poll_interval_ms == 0u64 { 15_000u64 } else { config.poll_interval_ms }
+    let poll_ns: u64 = poll_ms.saturating_mul(1_000_000u64)
+    let debounce_ms: u64 = if config.debounce_ms == 0u64 { 250u64 } else { config.debounce_ms }
+    let debounce_ns: u64 = debounce_ms.saturating_mul(1_000_000u64)
+    let last_poll_ns: u64 = std.sys.Clock.now()
+    let cycles: u64 = 0u64
+
+    loop {
+        if max_cycles is .Some(limit) {
+            if cycles >= limit {
+                break
+            }
+        }
+        cycles += 1u64
+
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = now_ns.saturating_sub(last_poll_ns)
+        let rem_ns: u64 = if elapsed_ns >= poll_ns { 0u64 } else { poll_ns - elapsed_ns }
+
+        let got_events: u64 = try {
+            lw.poll_once(mut core, rem_ns)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync daemon: watcher error: $e")
+                0u64
+            }
+        }
+
+        if got_events > 0u64 {
+            // Debounce rapid bursts by draining events during the quiet window.
+            let draining: bool = true
+            let burst_rounds: u64 = 0u64
+            while draining && burst_rounds < 16u64 {
+                let more: u64 = lw.poll_once(mut core, debounce_ns) ?? 0u64
+                if more == 0u64 {
+                    draining = false
+                }
+                burst_rounds += 1u64
+            }
+        }
+
+        let after_ns: u64 = std.sys.Clock.now()
+        let poll_due: bool = after_ns.saturating_sub(last_poll_ns) >= poll_ns
+        if got_events > 0u64 || poll_due {
+            last_poll_ns = after_ns
+            run_sync_step(config)
+        }
+    }
+    0u8
+}
+
+priv fn run_daemon_windows(
+    config: SyncConfig,
+    max_cycles: Option<u64>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SyncTransport, SyncCipher } {
+    let wcfg: watch.Config = watch.Config {
+        ignore: build_watch_ignores(config.extra_ignores),
+        coalesce_ms: if config.debounce_ms == 0u64 { 250u64 } else { config.debounce_ms },
+        gitignore: false,
+    }
+    let core: watch.Core = watch.Core.new(move wcfg)
+    let ww_res: Result<watch.WinWatch, std.sys.IoError> = try watch.WinWatch.open()
+    let ww: watch.WinWatch = match move ww_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bsync daemon: failed to open windows watcher: $e")
+            return 1u8
+        },
+    }
+    defer ww.close()
+
+    let _root: Option<u32> = ww.attach(mut core, config.folder)
+    let poll_ms: u64 = if config.poll_interval_ms == 0u64 { 15_000u64 } else { config.poll_interval_ms }
+    let poll_ns: u64 = poll_ms.saturating_mul(1_000_000u64)
+    let debounce_ms: u64 = if config.debounce_ms == 0u64 { 250u64 } else { config.debounce_ms }
+    let debounce_ns: u64 = debounce_ms.saturating_mul(1_000_000u64)
+    let last_poll_ns: u64 = std.sys.Clock.now()
+    let cycles: u64 = 0u64
+
+    loop {
+        if max_cycles is .Some(limit) {
+            if cycles >= limit {
+                break
+            }
+        }
+        cycles += 1u64
+
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = now_ns.saturating_sub(last_poll_ns)
+        let rem_ns: u64 = if elapsed_ns >= poll_ns { 0u64 } else { poll_ns - elapsed_ns }
+
+        let got_events: u64 = try {
+            ww.poll_once(mut core, rem_ns)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync daemon: watcher error: $e")
+                0u64
+            }
+        }
+
+        if got_events > 0u64 {
+            let draining: bool = true
+            let burst_rounds: u64 = 0u64
+            while draining && burst_rounds < 16u64 {
+                let more: u64 = ww.poll_once(mut core, debounce_ns) ?? 0u64
+                if more == 0u64 {
+                    draining = false
+                }
+                burst_rounds += 1u64
+            }
+        }
+
+        let after_ns: u64 = std.sys.Clock.now()
+        let poll_due: bool = after_ns.saturating_sub(last_poll_ns) >= poll_ns
+        if got_events > 0u64 || poll_due {
+            last_poll_ns = after_ns
+            run_sync_step(config)
+        }
+    }
+    0u8
+}
+
+priv fn run_daemon_poll(
+    config: SyncConfig,
+    max_cycles: Option<u64>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SyncTransport, SyncCipher } {
+    let poll_ms: u64 = if config.poll_interval_ms == 0u64 { 15_000u64 } else { config.poll_interval_ms }
+    let sleep_dur: std.time.Duration = std.time.Duration { ns: poll_ms.saturating_mul(1_000_000u64).to_i64() }
+    let cycles: u64 = 0u64
+
+    loop {
+        if max_cycles is .Some(limit) {
+            if cycles >= limit {
+                break
+            }
+        }
+        cycles += 1u64
+        std.sys.Clock.sleep(sleep_dur)
+        run_sync_step(config)
+    }
+    0u8
+}
+
+/// Runs the live bsync daemon: performs an initial sync, watches `config.folder` recursively
+/// with debouncing via `pkg/watch`, and performs periodic fallback polls every `poll_interval_ms`.
+/// Pass `max_cycles: .Some(n)` to stop after `n` watch/poll iterations (useful in tests).
+pub fn run_daemon(
+    config: SyncConfig,
+    max_cycles: Option<u64>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SyncTransport, SyncCipher } {
+    try {
+        let initial: SyncSummary = sync_once(config)?
+        std.sys.Stdio.eprintln("bsync daemon: initial sync ok (seq=${initial.latest_seq}, pulled=${initial.pulled}, pushed=${initial.pushed})")
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bsync daemon: initial sync failed (will retry): $e")
+        }
+    }
+
+    if std.os.target_os() == 0u8 {
+        return run_daemon_linux(config, max_cycles)
+    }
+    if std.os.target_os() == 2u8 {
+        return run_daemon_windows(config, max_cycles)
+    }
+    run_daemon_poll(config, max_cycles)
+}

@@ -1,0 +1,251 @@
+namespace bsync
+
+@derive(Copy, std.Json)
+priv struct BlobOkResponse {
+    ok: bool,
+}
+
+priv fn parse_query_u64(query_bytes: [u8], key: str) -> u64 {
+    if query_bytes.len == 0u64 {
+        return 0u64
+    }
+    let query_str: str = try {
+        std.text.from_utf8_slice(query_bytes)?
+    } catch {
+        std.Malformed { .. } => return 0u64
+    }
+    let pairs: Vec<str> = query_str.split("&")
+    let prefix: str = "$key="
+    for pair in pairs {
+        if pair.starts_with(prefix) {
+            let val: str = pair[prefix.len()..pair.len()].clone()
+            return std.num.parse_u64(val) ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn check_bearer_auth(req: http.Request, expected: Option<str>) -> bool {
+    match expected {
+        .None => true,
+        .Some(tok) if tok.is_empty() => true,
+        .Some(tok) => match req.bearer() {
+            .Some(got) => got == tok,
+            .None => false,
+        },
+    }
+}
+
+priv fn sync_error_response(e: SyncError) -> http.Response {
+    match e {
+        .InvalidPath { reason, .. } => http.Response.error_json(400u16, "invalid_path", reason),
+        .Protocol { detail } => http.Response.error_json(400u16, "protocol_error", detail),
+        .Transport { status, detail } => http.Response.error_json(if status == 0u16 { 502u16 } else { status }, "transport_error", detail),
+        _ => http.Response.error_json(500u16, "internal_error", "$e"),
+    }
+}
+
+/// HTTP application layer implementing the bsync v1 REST protocol backed by `bsqlite`.
+///
+/// Routes:
+/// - `GET /v1/health`
+/// - `GET /v1/vaults/{vault_id}/info`
+/// - `GET /v1/vaults/{vault_id}/changes?since=<seq>&limit=<n>`
+/// - `GET /v1/vaults/{vault_id}/snapshot`
+/// - `POST /v1/vaults/{vault_id}/revisions`
+/// - `GET /v1/vaults/{vault_id}/blobs/{hash}`
+/// - `PUT /v1/vaults/{vault_id}/blobs/{hash}`
+pub layer SyncServerApp(data_dir: str, bearer_token: Option<str>): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/health", 0u32)?
+        b.add(.Get, "/v1/vaults/{vault_id}/info", 1u32)?
+        b.add(.Get, "/v1/vaults/{vault_id}/changes", 2u32)?
+        b.add(.Get, "/v1/vaults/{vault_id}/snapshot", 3u32)?
+        b.add(.Post, "/v1/vaults/{vault_id}/revisions", 4u32)?
+        b.add(.Get, "/v1/vaults/{vault_id}/blobs/{hash}", 5u32)?
+        b.add(.Put, "/v1/vaults/{vault_id}/blobs/{hash}", 6u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        if req.route_id == 0u32 {
+            return http.Response.json(200u16, HealthResponse { status: "ok", version: version() })
+        }
+        if !check_bearer_auth(req, bearer_token) {
+            return http.Response.error_json(401u16, "unauthorized", "missing or invalid bearer token")
+        }
+
+        let .Some(vault_id) = req.param(0u64) else {
+            return http.Response.error_json(400u16, "bad_request", "missing vault_id")
+        }
+
+        let db_res: Result<bsqlite.Database, SyncError> = try open_server_db(server_state_db_path(data_dir))
+        let db: bsqlite.Database = match move db_res {
+            .Ok(d) => d,
+            .Err(e) => return sync_error_response(e),
+        }
+        defer bsqlite.Database.close(move db)
+
+        match req.route_id {
+            1u32 => {
+                try {
+                    let info: VaultInfo = server_get_vault_info(mut db, vault_id)?
+                    http.Response.json(200u16, info)
+                } catch {
+                    e => sync_error_response(e)
+                }
+            },
+            2u32 => {
+                let since: u64 = parse_query_u64(req.query(), "since")
+                let limit: u64 = parse_query_u64(req.query(), "limit")
+                try {
+                    let changes: ChangesResponse = server_get_changes(mut db, vault_id, since, limit)?
+                    http.Response.json(200u16, changes)
+                } catch {
+                    e => sync_error_response(e)
+                }
+            },
+            3u32 => {
+                try {
+                    let snap: SnapshotResponse = server_get_snapshot(mut db, vault_id)?
+                    http.Response.json(200u16, snap)
+                } catch {
+                    e => sync_error_response(e)
+                }
+            },
+            4u32 => {
+                let body_bytes: [u8] = req.body_bytes()
+                let body_str: str = try {
+                    std.text.from_utf8_slice(body_bytes)?
+                } catch {
+                    std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "body must be valid UTF-8")
+                }
+                let commit_req: CommitRequest = try {
+                    std.json.decode<CommitRequest>(body_str)?
+                } catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid CommitRequest JSON")
+                }
+                let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+                try {
+                    match server_commit_revision(mut db, vault_id, commit_req, now_s)? {
+                        .Committed(resp) => http.Response.json(200u16, resp),
+                        .Conflict(conflict) => http.Response.json(409u16, conflict),
+                    }
+                } catch {
+                    e => sync_error_response(e)
+                }
+            },
+            5u32 => {
+                let .Some(hash_hex) = req.param(1u64) else {
+                    return http.Response.error_json(400u16, "bad_request", "missing blob hash")
+                }
+                if !is_valid_hash_hex(hash_hex) {
+                    return http.Response.error_json(400u16, "invalid_hash", "blob hash must be 64 hex chars")
+                }
+                try {
+                    match server_get_blob(mut db, vault_id, hash_hex)? {
+                        .Some(bytes) => http.Response.bytes(200u16, move bytes).with_content_type("application/octet-stream"),
+                        .None => http.Response.error_json(404u16, "not_found", "blob not found"),
+                    }
+                } catch {
+                    e => sync_error_response(e)
+                }
+            },
+            6u32 => {
+                let .Some(hash_hex) = req.param(1u64) else {
+                    return http.Response.error_json(400u16, "bad_request", "missing blob hash")
+                }
+                if !is_valid_hash_hex(hash_hex) {
+                    return http.Response.error_json(400u16, "invalid_hash", "blob hash must be 64 hex chars")
+                }
+                try {
+                    server_put_blob(mut db, vault_id, hash_hex, req.body_bytes())?
+                    http.Response.json(200u16, BlobOkResponse { ok: true })
+                } catch {
+                    e => sync_error_response(e)
+                }
+            },
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+priv fn parse_bind_addr(bind: str) -> (u32, u16) fails { SyncError } {
+    let parts: Vec<str> = bind.split(":")
+    if parts.len() != 2u64 {
+        fail SyncError.Config { detail: "invalid bind address '$bind' (expected host:port)" }
+    }
+    let host: str = parts[0u64].trim()
+    let port_u64: u64 = try {
+        std.num.parse_u64(parts[1u64].trim())?
+    } catch {
+        _ => fail SyncError.Config { detail: "invalid port in bind address '$bind'" }
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail SyncError.Config { detail: "port out of range in bind address '$bind'" }
+    }
+    let port: u16 = port_u64.to_u16()
+    if host.is_empty() || host == "0.0.0.0" {
+        return (http.ANY_ADDR, port)
+    }
+    if host == "localhost" || host == "127.0.0.1" {
+        return (http.LOOPBACK, port)
+    }
+    match http.parse_ip(host) {
+        .Some(.V4 { addr }) => (addr, port),
+        _ => fail SyncError.Config { detail: "unsupported IPv4 bind host '$host'" },
+    }
+}
+
+/// Runs the bsync HTTP server on `bind` (e.g. `127.0.0.1:8787` or `0.0.0.0:8787`), storing
+/// SQLite state and blobs inside `data_dir` and optionally requiring `bearer_token`.
+pub fn serve(
+    bind: str,
+    data_dir: str,
+    bearer_token: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+    let (addr, port) = try {
+        parse_bind_addr(bind)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bsync serve: $e")
+            return 1u8
+        }
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bsync serve: failed to create data dir '$data_dir': $e")
+            return 1u8
+        }
+    }
+
+    provide { SyncServerApp(data_dir, bearer_token) } {
+        try {
+            let listener: std.os.Fd = http.listen_on(addr, port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+            defer { std.sys.Signals.close(move signals) ?? () }
+            std.sys.Stdio.eprintln("bsync server listening on http://$bind (data: $data_dir)")
+            let opts: http.ServeOptions = http.ServeOptions {
+                addr,
+                config: http.Config { max_body: 64u64 * 1024u64 * 1024u64 },
+            }
+            http.serve_on_signals(listener, signals, opts, { _ => http.TickAction.Continue })?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bsync serve error: network or signal I/O error")
+                1u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("bsync serve error: route conflict")
+                1u8
+            },
+        }
+    }
+}

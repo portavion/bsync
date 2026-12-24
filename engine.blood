@@ -1,0 +1,1264 @@
+namespace bsync
+
+/// Configuration for a synced local folder.
+@derive(Eq, Show, std.Json)
+pub struct SyncConfig {
+    pub folder: str,
+    pub server_url: str,
+    pub vault_id: str,
+    pub device_id: str,
+    pub device_name: str,
+    pub bearer_token: Option<str> = .None,
+    pub max_file_bytes: u64 = 52_428_800u64,
+    pub mass_delete_ratio: f64 = 0.5,
+    pub mass_delete_min_files: u64 = 10u64,
+    pub poll_interval_ms: u64 = 15_000u64,
+    pub debounce_ms: u64 = 300u64,
+    pub extra_ignores: Vec<str> = [],
+}
+
+/// Snapshot of local sync state for CLI status output and UI integration.
+@derive(Eq, Show, std.Json)
+pub struct SyncStatus {
+    pub connected: bool,
+    pub syncing: bool,
+    pub last_seq: u64,
+    pub tracked_files: u64,
+    pub pending_conflicts: u64,
+    pub last_error: Option<str>,
+}
+
+/// Abstract sync transport implemented by `HttpTransport` (live network) and
+/// `MemTransport` (deterministic in-memory tests).
+pub service SyncTransport {
+    fn get_info(vault_id: str) -> VaultInfo fails { SyncError };
+    fn get_changes(vault_id: str, since: u64) -> ChangesResponse fails { SyncError };
+    fn get_snapshot(vault_id: str) -> SnapshotResponse fails { SyncError };
+    fn commit_revision(vault_id: str, req: CommitRequest) -> CommitOutcome fails { SyncError };
+    fn get_blob(vault_id: str, hash_hex: str) -> Vec<u8> fails { SyncError };
+    fn put_blob(vault_id: str, hash_hex: str, data: Vec<u8>) fails { SyncError };
+}
+
+/// In-memory vault storage used by `MemServer`.
+pub struct MemVault {
+    pub latest_seq: u64 = 0u64,
+    pub pruned_before_seq: u64 = 0u64,
+    pub revisions: Vec<RevisionRecord> = [],
+    pub blobs: Map<str, Vec<u8>> = Map.new(),
+}
+
+/// Deterministic in-memory sync server backing `MemTransport`.
+pub struct MemServer {
+    pub online: bool = true,
+    pub now_s: i64 = 1_797_350_400i64,
+    pub vaults: Map<str, MemVault> = Map.new(),
+}
+
+priv fn mem_require_online(srv: MemServer) fails { SyncError } {
+    if !srv.online {
+        fail SyncError.Transport { status: 503u16, detail: "server offline" }
+    }
+}
+
+priv fn unwrap_mem_res<T>(move r: Result<T, SyncError>) -> T fails { SyncError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// In-memory `SyncTransport` layer backed by a shared `MemServer`.
+pub layer MemTransport(server: view std.sync.Shared<std.sync.Mutex<MemServer>>): SyncTransport {
+
+    fn get_info(vault_id: str) -> VaultInfo fails { SyncError } {
+        let res: Result<VaultInfo, SyncError> = std.sync.Shared.with_mutex(server, { mut srv =>
+            try {
+                mem_require_online(srv)?
+                match srv.vaults.get_view(vault_id) {
+                    .Some(v) => VaultInfo {
+                        vault_id: vault_id.clone(),
+                        latest_seq: v.latest_seq,
+                        pruned_before_seq: v.pruned_before_seq,
+                    },
+                    .None => VaultInfo {
+                        vault_id: vault_id.clone(),
+                        latest_seq: 0u64,
+                        pruned_before_seq: 0u64,
+                    },
+                }
+            }
+        })
+        unwrap_mem_res(move res)?
+    }
+
+    fn get_changes(vault_id: str, since: u64) -> ChangesResponse fails { SyncError } {
+        let res: Result<ChangesResponse, SyncError> = std.sync.Shared.with_mutex(server, { mut srv =>
+            try {
+                mem_require_online(srv)?
+                match srv.vaults.get_view(vault_id) {
+                    .Some(v) => {
+                        let out: Vec<RevisionRecord> = Vec.new()
+                        for rec in v.revisions {
+                            if rec.seq > since {
+                                out.push(rec.clone())
+                            }
+                        }
+                        ChangesResponse { changes: out, latest_seq: v.latest_seq, has_more: false }
+                    },
+                    .None => ChangesResponse { changes: Vec.new(), latest_seq: 0u64, has_more: false },
+                }
+            }
+        })
+        unwrap_mem_res(move res)?
+    }
+
+    fn get_snapshot(vault_id: str) -> SnapshotResponse fails { SyncError } {
+        let res: Result<SnapshotResponse, SyncError> = std.sync.Shared.with_mutex(server, { mut srv =>
+            try {
+                mem_require_online(srv)?
+                match srv.vaults.get_view(vault_id) {
+                    .Some(v) => {
+                        let latest_by_id: Map<str, RevisionRecord> = Map.new()
+                        for rec in v.revisions {
+                            latest_by_id.insert(rec.file_id.clone(), rec.clone())
+                        }
+                        let files: Vec<RevisionRecord> = Vec.new()
+                        for fid in latest_by_id.keys_view() {
+                            if latest_by_id.lookup(fid) is .Some(rec) {
+                                if !rec.deleted {
+                                    files.push(move rec)
+                                }
+                            }
+                        }
+                        SnapshotResponse { latest_seq: v.latest_seq, files }
+                    },
+                    .None => SnapshotResponse { latest_seq: 0u64, files: Vec.new() },
+                }
+            }
+        })
+        unwrap_mem_res(move res)?
+    }
+
+    fn commit_revision(vault_id: str, req: CommitRequest) -> CommitOutcome fails { SyncError } {
+        let res: Result<CommitOutcome, SyncError> = std.sync.Shared.with_mutex(server, { mut srv =>
+            try {
+                mem_require_online(srv)?
+                let norm_path: str = normalize_rel_path(req.path)?
+                let v: MemVault = match srv.vaults.remove(vault_id) {
+                    .Some(existing) => existing,
+                    .None => MemVault { latest_seq: 0u64, pruned_before_seq: 0u64, revisions: Vec.new(), blobs: Map.new() },
+                }
+                let latest_opt: Option<RevisionRecord> = .None
+                for rec in v.revisions {
+                    if rec.file_id == req.file_id {
+                        latest_opt = .Some(rec.clone())
+                    }
+                }
+                let current_rev: u64 = match latest_opt {
+                    .Some(r) => r.rev,
+                    .None => 0u64,
+                }
+                if current_rev != req.expected_rev {
+                    srv.vaults.insert(vault_id.clone(), move v)
+                    match latest_opt {
+                        .Some(latest) => .Conflict(ConflictResponse { error: "revision conflict", latest }),
+                        .None => fail SyncError.Protocol { detail: "expected_rev mismatch on missing file" },
+                    }
+                } else {
+                    if !req.deleted && !req.content_b64.is_empty() && !req.hash_hex.is_empty() {
+                        let blob: Vec<u8> = base64_decode(req.content_b64)?
+                        v.blobs.insert(req.hash_hex.clone(), move blob)
+                    }
+                    v.latest_seq += 1u64
+                    let new_seq: u64 = v.latest_seq
+                    let new_rev: u64 = current_rev + 1u64
+                    let meta: EntryMeta = EntryMeta {
+                        path: norm_path,
+                        size: req.size,
+                        mtime_ns: req.mtime_ns,
+                        hash_hex: req.hash_hex.clone(),
+                        deleted: req.deleted,
+                        rename_from: req.rename_from.clone(),
+                    }
+                    let payload_b64: str = encode_entry_meta_b64(meta)
+                    v.revisions.push(RevisionRecord {
+                        seq: new_seq,
+                        file_id: req.file_id.clone(),
+                        rev: new_rev,
+                        device_id: req.device_id.clone(),
+                        created_at: srv.now_s,
+                        deleted: req.deleted,
+                        payload_b64,
+                        hash_hex: req.hash_hex.clone(),
+                        size: req.size,
+                    })
+                    srv.now_s += 1i64
+                    srv.vaults.insert(vault_id.clone(), move v)
+                    .Committed(CommitResponse {
+                        seq: new_seq,
+                        file_id: req.file_id.clone(),
+                        rev: new_rev,
+                    })
+                }
+            }
+        })
+        unwrap_mem_res(move res)?
+    }
+
+    fn get_blob(vault_id: str, hash_hex: str) -> Vec<u8> fails { SyncError } {
+        let res: Result<Vec<u8>, SyncError> = std.sync.Shared.with_mutex(server, { mut srv =>
+            try {
+                mem_require_online(srv)?
+                match srv.vaults.get_view(vault_id) {
+                    .Some(v) => match v.blobs.lookup(hash_hex) {
+                        .Some(bytes) => bytes,
+                        .None => fail SyncError.Transport { status: 404u16, detail: "blob not found: $hash_hex" },
+                    },
+                    .None => fail SyncError.Transport { status: 404u16, detail: "vault not found: $vault_id" },
+                }
+            }
+        })
+        unwrap_mem_res(move res)?
+    }
+
+    fn put_blob(vault_id: str, hash_hex: str, data: Vec<u8>) fails { SyncError } {
+        let res: Result<u64, SyncError> = std.sync.Shared.with_mutex(server, { mut srv =>
+            try {
+                mem_require_online(srv)?
+                let v: MemVault = match srv.vaults.remove(vault_id) {
+                    .Some(existing) => existing,
+                    .None => MemVault { latest_seq: 0u64, pruned_before_seq: 0u64, revisions: Vec.new(), blobs: Map.new() },
+                }
+                v.blobs.insert(hash_hex.clone(), data.clone())
+                srv.vaults.insert(vault_id.clone(), move v)
+                0u64
+            }
+        })
+        let _ = unwrap_mem_res(move res)?
+    }
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let end: u64 = url.len()
+    while end > 0u64 && url.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    url[0u64..end].clone()
+}
+
+priv fn http_err_to_sync(e: http.ClientError) -> SyncError {
+    match e {
+        .Request { url, .. } => SyncError.Transport { status: 0u16, detail: "request failed: $url" },
+        .Response { status, url, .. } => SyncError.Transport { status, detail: "HTTP $status from $url" },
+    }
+}
+
+priv fn attach_bearer(move req: http.ClientRequest, bearer_token: Option<str>) -> http.ClientRequest fails { SyncError } {
+    match bearer_token {
+        .Some(tok) if !tok.is_empty() => {
+            try {
+                req.with_bearer(tok)?
+            } catch {
+                _ => fail SyncError.Config { detail: "invalid bearer token header" }
+            }
+        },
+        _ => req,
+    }
+}
+
+priv fn decode_resp_json<T: std.Json>(resp: http.ClientResponse) -> T fails { SyncError } {
+    try {
+        resp.json<T>()?
+    } catch {
+        e => fail http_err_to_sync(e)
+    }
+}
+
+/// Live HTTP `SyncTransport` layer over `pkg/http`, supporting plain `http://` (e.g. Tailscale)
+/// with optional `Authorization: Bearer <token>`.
+pub layer HttpTransport(server_url: str, bearer_token: Option<str>): SyncTransport needs { http.Call } {
+    fn get_info(vault_id: str) -> VaultInfo fails { SyncError } {
+        let base: str = trim_trailing_slash(server_url)
+        let req: http.ClientRequest = attach_bearer(http.ClientRequest.get("$base/v1/vaults/$vault_id/info"), bearer_token)?
+        let resp: http.ClientResponse = try { http.Call.execute(req)? } catch { e => fail http_err_to_sync(e) }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail SyncError.Transport { status: resp.status, detail: "GET info returned HTTP ${resp.status}" }
+        }
+        decode_resp_json<VaultInfo>(resp)?
+    }
+
+    fn get_changes(vault_id: str, since: u64) -> ChangesResponse fails { SyncError } {
+        let base: str = trim_trailing_slash(server_url)
+        let req: http.ClientRequest = attach_bearer(http.ClientRequest.get("$base/v1/vaults/$vault_id/changes?since=$since"), bearer_token)?
+        let resp: http.ClientResponse = try { http.Call.execute(req)? } catch { e => fail http_err_to_sync(e) }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail SyncError.Transport { status: resp.status, detail: "GET changes returned HTTP ${resp.status}" }
+        }
+        decode_resp_json<ChangesResponse>(resp)?
+    }
+
+    fn get_snapshot(vault_id: str) -> SnapshotResponse fails { SyncError } {
+        let base: str = trim_trailing_slash(server_url)
+        let req: http.ClientRequest = attach_bearer(http.ClientRequest.get("$base/v1/vaults/$vault_id/snapshot"), bearer_token)?
+        let resp: http.ClientResponse = try { http.Call.execute(req)? } catch { e => fail http_err_to_sync(e) }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail SyncError.Transport { status: resp.status, detail: "GET snapshot returned HTTP ${resp.status}" }
+        }
+        decode_resp_json<SnapshotResponse>(resp)?
+    }
+
+    fn commit_revision(vault_id: str, req_body: CommitRequest) -> CommitOutcome fails { SyncError } {
+        let base: str = trim_trailing_slash(server_url)
+        let raw_req: http.ClientRequest = http.ClientRequest.post("$base/v1/vaults/$vault_id/revisions").with_json(req_body)
+        let req: http.ClientRequest = attach_bearer(move raw_req, bearer_token)?
+        let resp: http.ClientResponse = try { http.Call.execute(req)? } catch { e => fail http_err_to_sync(e) }
+        if resp.status == 409u16 {
+            let conflict: ConflictResponse = decode_resp_json<ConflictResponse>(resp)?
+            return .Conflict(conflict)
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail SyncError.Transport { status: resp.status, detail: "POST revision returned HTTP ${resp.status}" }
+        }
+        let committed: CommitResponse = decode_resp_json<CommitResponse>(resp)?
+        .Committed(committed)
+    }
+
+    fn get_blob(vault_id: str, hash_hex: str) -> Vec<u8> fails { SyncError } {
+        let base: str = trim_trailing_slash(server_url)
+        let req: http.ClientRequest = attach_bearer(
+            http.ClientRequest.get("$base/v1/vaults/$vault_id/blobs/$hash_hex").with_max_response_bytes(64u64 * 1024u64 * 1024u64),
+            bearer_token,
+        )?
+        let resp: http.ClientResponse = try { http.Call.execute(req)? } catch { e => fail http_err_to_sync(e) }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail SyncError.Transport { status: resp.status, detail: "GET blob returned HTTP ${resp.status}" }
+        }
+        resp.body
+    }
+
+    fn put_blob(vault_id: str, hash_hex: str, data: Vec<u8>) fails { SyncError } {
+        let base: str = trim_trailing_slash(server_url)
+        let raw_req: http.ClientRequest = http.ClientRequest.put("$base/v1/vaults/$vault_id/blobs/$hash_hex").with_bytes_body(data.clone())
+        let req: http.ClientRequest = attach_bearer(move raw_req, bearer_token)?
+        let resp: http.ClientResponse = try { http.Call.execute(req)? } catch { e => fail http_err_to_sync(e) }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail SyncError.Transport { status: resp.status, detail: "PUT blob returned HTTP ${resp.status}" }
+        }
+    }
+}
+
+priv struct LocalFile {
+    path: str,
+    size: u64,
+    mtime_ns: u64,
+    hash_hex: str,
+    bytes: Vec<u8>,
+}
+
+priv fn scan_dir_rec(
+    root: str,
+    rel_prefix: str,
+    extra_ignores: Vec<str>,
+    max_file_bytes: u64,
+    mut out: Vec<LocalFile>,
+) needs { std.sys.Fs } fails { SyncError } {
+    let dir_path: str = if rel_prefix.is_empty() { root.clone() } else { std.path.join(root, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir_path)?
+    } catch {
+        e => fail SyncError.Io { detail: "list '$dir_path': $e" }
+    }
+    for ent in entries {
+        let rel: str = if rel_prefix.is_empty() { ent.name.clone() } else { "$rel_prefix/${ent.name}" }
+        if should_ignore(rel, extra_ignores) {
+            continue
+        }
+        let abs: str = std.path.join(root, rel)
+        match ent.kind {
+            .Dir => scan_dir_rec(root, rel, extra_ignores, max_file_bytes, mut out)?,
+            .File => {
+                let st: std.sys.Stat = try {
+                    std.sys.Fs.stat(abs)?
+                } catch {
+                    e => fail SyncError.Io { detail: "stat '$abs': $e" }
+                }
+                if max_file_bytes > 0u64 && st.len > max_file_bytes {
+                    fail SyncError.FileTooLarge { path: rel, size: st.len, limit: max_file_bytes }
+                }
+                let norm: str = normalize_rel_path(rel)?
+                let bytes: Vec<u8> = try {
+                    std.sys.Fs.read(abs)?
+                } catch {
+                    e => fail SyncError.Io { detail: "read '$abs': $e" }
+                }
+                let hash_hex: str = blake3_hex(bytes.view_of())
+                let mtime_ns: u64 = if st.modified.ns < 0i64 { 0u64 } else { st.modified.ns.to_u64() }
+                out.push(LocalFile {
+                    path: norm,
+                    size: bytes.len(),
+                    mtime_ns,
+                    hash_hex,
+                    bytes,
+                })
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn scan_local_files(config: SyncConfig) -> Vec<LocalFile> needs { std.sys.Fs } fails { SyncError } {
+    let out: Vec<LocalFile> = Vec.new()
+    scan_dir_rec(config.folder, "", config.extra_ignores, config.max_file_bytes, mut out)?
+    out
+}
+
+priv fn write_file_atomic_rel(folder: str, rel_path: str, bytes: [u8]) needs { std.sys.Fs } fails { SyncError } {
+    let abs: str = std.path.join(folder, rel_path)
+    if (try std.path.parent(abs)) is .Ok(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail SyncError.Io { detail: "mkdir '$parent': $e" }
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(abs, bytes)?
+    } catch {
+        e => fail SyncError.Io { detail: "write '$abs': $e" }
+    }
+}
+
+priv fn remove_file_rel_if_exists(folder: str, rel_path: str) needs { std.sys.Fs } fails { SyncError } {
+    let abs: str = std.path.join(folder, rel_path)
+    let exists: bool = std.sys.Fs.exists(abs) ?? false
+    if !exists {
+        return ()
+    }
+    try {
+        std.sys.Fs.remove(abs)?
+    } catch {
+        e => fail SyncError.Io { detail: "remove '$abs': $e" }
+    }
+}
+
+priv fn read_file_rel_if_exists(folder: str, rel_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SyncError } {
+    let abs: str = std.path.join(folder, rel_path)
+    let exists: bool = std.sys.Fs.exists(abs) ?? false
+    if !exists {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(abs)?
+    } catch {
+        e => fail SyncError.Io { detail: "read '$abs': $e" }
+    }
+    .Some(bytes)
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0$v" } else { "$v" }
+}
+
+priv fn format_conflict_stamp(ts: std.time.Timestamp) -> str {
+    let dt: std.time.DateTime = std.time.at_offset(ts, 0i64)
+    let yr: i32 = dt.date.year
+    let mo: str = pad2(dt.date.month.to_u64())
+    let dy: str = pad2(dt.date.day.to_u64())
+    let hr: str = pad2(dt.time.hour.to_u64())
+    let mn: str = pad2(dt.time.minute.to_u64())
+    let sc: str = pad2(dt.time.second.to_u64())
+    "$yr$mo$dy-$hr$mn$sc"
+}
+
+priv fn choose_conflict_path(config: SyncConfig, rel_path: str, stamp: str) -> str needs { std.sys.Fs } {
+    let device_label: str = if config.device_name.is_empty() { config.device_id.clone() } else { config.device_name.clone() }
+    let candidate: str = conflict_path(rel_path, device_label, stamp)
+    let abs: str = std.path.join(config.folder, candidate)
+    let exists: bool = std.sys.Fs.exists(abs) ?? false
+    if !exists {
+        return candidate
+    }
+    let suffix: u64 = 1u64
+    while suffix < 1000u64 {
+        let next: str = conflict_path(rel_path, device_label, "$stamp-$suffix")
+        let next_abs: str = std.path.join(config.folder, next)
+        let taken: bool = std.sys.Fs.exists(next_abs) ?? false
+        if !taken {
+            return next
+        }
+        suffix += 1u64
+    }
+    candidate
+}
+
+priv fn generate_file_id(device_id: str, path: str, now_ns: i64, seq_hint: u64) -> str {
+    let seed: str = "$device_id|$path|$now_ns|$seq_hint"
+    let raw: Vec<u8> = std.bytes.of_str(seed)
+    let digest: str = blake3_hex(raw.view_of())
+    digest[0u64..32u64].clone()
+}
+
+priv fn find_tracked_by_id(tracked: Vec<TrackedFile>, file_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tracked.len() {
+        if tracked[i].file_id == file_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_tracked_live_by_path(tracked: Vec<TrackedFile>, path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tracked.len() {
+        if !tracked[i].deleted && tracked[i].path == path {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_local_by_path(locals: Vec<LocalFile>, path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < locals.len() {
+        if locals[i].path == path {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_local_case_collision(locals: Vec<LocalFile>, path: str) -> Option<u64> {
+    let folded: str = case_fold_path(path)
+    let i: u64 = 0u64
+    while i < locals.len() {
+        if locals[i].path != path && case_fold_path(locals[i].path) == folded {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn check_mass_delete_guard(config: SyncConfig, tracked: Vec<TrackedFile>, locals: Vec<LocalFile>) fails { SyncError } {
+    let tracked_live: u64 = 0u64
+    let missing_count: u64 = 0u64
+    let untracked_hashes: Map<str, u64> = Map.new()
+
+    for lf in locals {
+        if find_tracked_live_by_path(tracked, lf.path).is_none() {
+            let prev: u64 = untracked_hashes.lookup(lf.hash_hex) ?? 0u64
+            untracked_hashes.insert(lf.hash_hex.clone(), prev + 1u64)
+        }
+    }
+
+    for tf in tracked {
+        if tf.deleted {
+            continue
+        }
+        tracked_live += 1u64
+        if find_local_by_path(locals, tf.path).is_none() {
+            let avail: u64 = untracked_hashes.lookup(tf.hash_hex) ?? 0u64
+            if avail > 0u64 {
+                untracked_hashes.insert(tf.hash_hex.clone(), avail - 1u64)
+            } else {
+                missing_count += 1u64
+            }
+        }
+    }
+
+    if tracked_live >= config.mass_delete_min_files && missing_count > 0u64 {
+        let ratio: f64 = missing_count.to_f64() / tracked_live.to_f64()
+        if ratio >= config.mass_delete_ratio {
+            fail SyncError.MassDelete { deleted_count: missing_count, tracked_count: tracked_live }
+        }
+    }
+}
+
+priv fn apply_remote_record(
+    config: SyncConfig,
+    rec: RevisionRecord,
+    mut db: bsqlite.Database,
+    mut tracked: Vec<TrackedFile>,
+    mut summary: SyncSummary,
+) needs { std.sys.Fs, std.sys.Clock, SyncTransport, SyncCipher } fails { SyncError } {
+    let meta: EntryMeta = decode_entry_meta_b64(rec.payload_b64)?
+    let remote_path: str = normalize_rel_path(meta.path)?
+    let stamp: str = format_conflict_stamp(std.sys.Clock.wall())
+
+    if find_tracked_by_id(tracked, rec.file_id) is .Some(idx) {
+        if tracked[idx].rev >= rec.rev {
+            return ()
+        }
+
+        if rec.deleted {
+            let old_path: str = tracked[idx].path.clone()
+            let old_hash: str = tracked[idx].hash_hex.clone()
+            let disk_opt: Option<Vec<u8>> = read_file_rel_if_exists(config.folder, old_path)?
+            match disk_opt {
+                .Some(disk_bytes) => {
+                    let disk_hash: str = blake3_hex(disk_bytes.view_of())
+                    if disk_hash == old_hash {
+                        remove_file_rel_if_exists(config.folder, old_path)?
+                        let updated: TrackedFile = TrackedFile {
+                            file_id: rec.file_id.clone(),
+                            path: remote_path,
+                            rev: rec.rev,
+                            hash_hex: "",
+                            size: 0u64,
+                            mtime_ns: meta.mtime_ns,
+                            deleted: true,
+                            base_content: Vec.new(),
+                        }
+                        upsert_tracked_file(mut db, updated)?
+                        tracked[idx] = updated
+                        summary.deleted += 1u64
+                        summary.pulled += 1u64
+                    } else {
+                        // Edit vs delete: local edit wins; advance rev so push resurrects cleanly.
+                        let updated: TrackedFile = TrackedFile {
+                            file_id: rec.file_id.clone(),
+                            path: old_path,
+                            rev: rec.rev,
+                            hash_hex: "",
+                            size: 0u64,
+                            mtime_ns: meta.mtime_ns,
+                            deleted: true,
+                            base_content: Vec.new(),
+                        }
+                        upsert_tracked_file(mut db, updated)?
+                        tracked[idx] = updated
+                        summary.pulled += 1u64
+                    }
+                },
+                .None => {
+                    let updated: TrackedFile = TrackedFile {
+                        file_id: rec.file_id.clone(),
+                        path: remote_path,
+                        rev: rec.rev,
+                        hash_hex: "",
+                        size: 0u64,
+                        mtime_ns: meta.mtime_ns,
+                        deleted: true,
+                        base_content: Vec.new(),
+                    }
+                    upsert_tracked_file(mut db, updated)?
+                    tracked[idx] = updated
+                    summary.pulled += 1u64
+                },
+            }
+            return ()
+        }
+
+        let sealed: Vec<u8> = SyncTransport.get_blob(config.vault_id, rec.hash_hex)?
+        let remote_bytes: Vec<u8> = SyncCipher.open(sealed.view_of())?
+        let old_path: str = tracked[idx].path.clone()
+        let old_hash: str = tracked[idx].hash_hex.clone()
+        let base_bytes: Vec<u8> = tracked[idx].base_content.clone()
+        let was_deleted: bool = tracked[idx].deleted
+
+        let local_bytes_opt: Option<Vec<u8>> = if !was_deleted {
+            read_file_rel_if_exists(config.folder, old_path)?
+        } else {
+            read_file_rel_if_exists(config.folder, remote_path)?
+        }
+
+        let local_modified: bool = match local_bytes_opt {
+            .Some(lb) => {
+                let lh: str = blake3_hex(lb.view_of())
+                was_deleted || lh != old_hash
+            },
+            .None => false,
+        }
+
+        if !local_modified {
+            if !was_deleted && old_path != remote_path {
+                if case_fold_path(old_path) == case_fold_path(remote_path) {
+                    let tmp_rel: str = "$old_path.bsync-case-tmp"
+                    let old_abs: str = std.path.join(config.folder, old_path)
+                    let tmp_abs: str = std.path.join(config.folder, tmp_rel)
+                    let new_abs: str = std.path.join(config.folder, remote_path)
+                    std.sys.Fs.rename(old_abs, tmp_abs) ?? ()
+                    std.sys.Fs.rename(tmp_abs, new_abs) ?? ()
+                } else {
+                    remove_file_rel_if_exists(config.folder, old_path)?
+                }
+            }
+            write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
+            let updated: TrackedFile = TrackedFile {
+                file_id: rec.file_id.clone(),
+                path: remote_path,
+                rev: rec.rev,
+                hash_hex: rec.hash_hex.clone(),
+                size: remote_bytes.len(),
+                mtime_ns: meta.mtime_ns,
+                deleted: false,
+                base_content: remote_bytes,
+            }
+            upsert_tracked_file(mut db, updated)?
+            tracked[idx] = updated
+            summary.pulled += 1u64
+            return ()
+        }
+
+        let local_bytes: Vec<u8> = match local_bytes_opt {
+            .Some(lb) => lb,
+            .None => Vec.new(),
+        }
+        let local_hash: str = blake3_hex(local_bytes.view_of())
+        if local_hash == rec.hash_hex {
+            if old_path != remote_path {
+                remove_file_rel_if_exists(config.folder, old_path)?
+                write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
+            }
+            let updated: TrackedFile = TrackedFile {
+                file_id: rec.file_id.clone(),
+                path: remote_path,
+                rev: rec.rev,
+                hash_hex: rec.hash_hex.clone(),
+                size: remote_bytes.len(),
+                mtime_ns: meta.mtime_ns,
+                deleted: false,
+                base_content: remote_bytes,
+            }
+            upsert_tracked_file(mut db, updated)?
+            tracked[idx] = updated
+            summary.pulled += 1u64
+            return ()
+        }
+
+        if old_path != remote_path {
+            remove_file_rel_if_exists(config.folder, old_path)?
+        }
+
+        let can_text_merge: bool = is_plain_text(remote_path, local_bytes.view_of())
+            && is_plain_text(remote_path, remote_bytes.view_of())
+            && is_plain_text(remote_path, base_bytes.view_of())
+
+        if can_text_merge {
+            let base_str: str = std.text.from_utf8_lossy(base_bytes.view_of())
+            let local_str: str = std.text.from_utf8_lossy(local_bytes.view_of())
+            let remote_str: str = std.text.from_utf8_lossy(remote_bytes.view_of())
+            match merge_text(base_str, local_str, remote_str) {
+                .Clean(merged) => {
+                    let merged_bytes: Vec<u8> = std.bytes.of_str(merged)
+                    write_file_atomic_rel(config.folder, remote_path, merged_bytes.view_of())?
+                    let updated: TrackedFile = TrackedFile {
+                        file_id: rec.file_id.clone(),
+                        path: remote_path,
+                        rev: rec.rev,
+                        hash_hex: rec.hash_hex.clone(),
+                        size: remote_bytes.len(),
+                        mtime_ns: meta.mtime_ns,
+                        deleted: false,
+                        base_content: remote_bytes,
+                    }
+                    upsert_tracked_file(mut db, updated)?
+                    tracked[idx] = updated
+                    summary.merged += 1u64
+                    summary.pulled += 1u64
+                    return ()
+                },
+                .Conflict { merged, conflict_copy } => {
+                    let merged_bytes: Vec<u8> = std.bytes.of_str(merged)
+                    let copy_bytes: Vec<u8> = std.bytes.of_str(conflict_copy)
+                    let copy_rel: str = choose_conflict_path(config, remote_path, stamp)
+                    write_file_atomic_rel(config.folder, remote_path, merged_bytes.view_of())?
+                    write_file_atomic_rel(config.folder, copy_rel, copy_bytes.view_of())?
+                    let updated: TrackedFile = TrackedFile {
+                        file_id: rec.file_id.clone(),
+                        path: remote_path,
+                        rev: rec.rev,
+                        hash_hex: rec.hash_hex.clone(),
+                        size: remote_bytes.len(),
+                        mtime_ns: meta.mtime_ns,
+                        deleted: false,
+                        base_content: remote_bytes,
+                    }
+                    upsert_tracked_file(mut db, updated)?
+                    tracked[idx] = updated
+                    summary.conflicts += 1u64
+                    summary.pulled += 1u64
+                    return ()
+                },
+            }
+        }
+
+        let copy_rel: str = choose_conflict_path(config, remote_path, stamp)
+        write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
+        write_file_atomic_rel(config.folder, copy_rel, local_bytes.view_of())?
+        let updated: TrackedFile = TrackedFile {
+            file_id: rec.file_id.clone(),
+            path: remote_path,
+            rev: rec.rev,
+            hash_hex: rec.hash_hex.clone(),
+            size: remote_bytes.len(),
+            mtime_ns: meta.mtime_ns,
+            deleted: false,
+            base_content: remote_bytes,
+        }
+        upsert_tracked_file(mut db, updated)?
+        tracked[idx] = updated
+        summary.conflicts += 1u64
+        summary.pulled += 1u64
+        return ()
+    }
+
+    // Untracked remote file_id
+    if rec.deleted {
+        let rec_tracked: TrackedFile = TrackedFile {
+            file_id: rec.file_id.clone(),
+            path: remote_path,
+            rev: rec.rev,
+            hash_hex: "",
+            size: 0u64,
+            mtime_ns: meta.mtime_ns,
+            deleted: true,
+            base_content: Vec.new(),
+        }
+        upsert_tracked_file(mut db, rec_tracked)?
+        tracked.push(rec_tracked)
+        return ()
+    }
+
+    let sealed: Vec<u8> = SyncTransport.get_blob(config.vault_id, rec.hash_hex)?
+    let remote_bytes: Vec<u8> = SyncCipher.open(sealed.view_of())?
+
+    // Check for case-only collision against an existing local file with a different path casing.
+    let current_locals: Vec<LocalFile> = scan_local_files(config)?
+    if find_local_case_collision(current_locals, remote_path) is .Some(cidx) {
+        let colliding: LocalFile = current_locals[cidx].clone()
+        let copy_rel: str = choose_conflict_path(config, colliding.path, stamp)
+        write_file_atomic_rel(config.folder, copy_rel, colliding.bytes.view_of())?
+        remove_file_rel_if_exists(config.folder, colliding.path)?
+        write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
+        let rec_tracked: TrackedFile = TrackedFile {
+            file_id: rec.file_id.clone(),
+            path: remote_path,
+            rev: rec.rev,
+            hash_hex: rec.hash_hex.clone(),
+            size: remote_bytes.len(),
+            mtime_ns: meta.mtime_ns,
+            deleted: false,
+            base_content: remote_bytes,
+        }
+        upsert_tracked_file(mut db, rec_tracked)?
+        tracked.push(rec_tracked)
+        summary.conflicts += 1u64
+        summary.pulled += 1u64
+        return ()
+    }
+
+    let existing_opt: Option<Vec<u8>> = read_file_rel_if_exists(config.folder, remote_path)?
+    match existing_opt {
+        .None => {
+            write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
+            let rec_tracked: TrackedFile = TrackedFile {
+                file_id: rec.file_id.clone(),
+                path: remote_path,
+                rev: rec.rev,
+                hash_hex: rec.hash_hex.clone(),
+                size: remote_bytes.len(),
+                mtime_ns: meta.mtime_ns,
+                deleted: false,
+                base_content: remote_bytes,
+            }
+            upsert_tracked_file(mut db, rec_tracked)?
+            tracked.push(rec_tracked)
+            summary.pulled += 1u64
+        },
+        .Some(local_bytes) => {
+            let local_hash: str = blake3_hex(local_bytes.view_of())
+            if local_hash == rec.hash_hex {
+                let rec_tracked: TrackedFile = TrackedFile {
+                    file_id: rec.file_id.clone(),
+                    path: remote_path,
+                    rev: rec.rev,
+                    hash_hex: rec.hash_hex.clone(),
+                    size: remote_bytes.len(),
+                    mtime_ns: meta.mtime_ns,
+                    deleted: false,
+                    base_content: remote_bytes,
+                }
+                upsert_tracked_file(mut db, rec_tracked)?
+                tracked.push(rec_tracked)
+                summary.pulled += 1u64
+            } else {
+                let copy_rel: str = choose_conflict_path(config, remote_path, stamp)
+                write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
+                write_file_atomic_rel(config.folder, copy_rel, local_bytes.view_of())?
+                let rec_tracked: TrackedFile = TrackedFile {
+                    file_id: rec.file_id.clone(),
+                    path: remote_path,
+                    rev: rec.rev,
+                    hash_hex: rec.hash_hex.clone(),
+                    size: remote_bytes.len(),
+                    mtime_ns: meta.mtime_ns,
+                    deleted: false,
+                    base_content: remote_bytes,
+                }
+                upsert_tracked_file(mut db, rec_tracked)?
+                tracked.push(rec_tracked)
+                summary.conflicts += 1u64
+                summary.pulled += 1u64
+            }
+        },
+    }
+}
+
+priv fn push_single_file(
+    config: SyncConfig,
+    file_id: str,
+    expected_rev: u64,
+    local: LocalFile,
+    rename_from: Option<str>,
+    mut db: bsqlite.Database,
+    mut tracked: Vec<TrackedFile>,
+    mut last_seq: u64,
+    mut summary: SyncSummary,
+) needs { std.sys.Fs, std.sys.Clock, SyncTransport, SyncCipher } fails { SyncError } {
+    let cur_expected: u64 = expected_rev
+    let cur_local: LocalFile = local.clone()
+    let cur_rename: Option<str> = rename_from.clone()
+    let attempt: u64 = 0u64
+
+    while attempt < 4u64 {
+        let sealed: Vec<u8> = SyncCipher.seal(cur_local.bytes.view_of())?
+        SyncTransport.put_blob(config.vault_id, cur_local.hash_hex, sealed)?
+        let req: CommitRequest = CommitRequest {
+            file_id: file_id.clone(),
+            expected_rev: cur_expected,
+            device_id: config.device_id.clone(),
+            path: cur_local.path.clone(),
+            size: cur_local.size,
+            mtime_ns: cur_local.mtime_ns,
+            hash_hex: cur_local.hash_hex.clone(),
+            deleted: false,
+            rename_from: cur_rename.clone(),
+            content_b64: base64_encode(sealed.view_of()),
+        }
+        match SyncTransport.commit_revision(config.vault_id, req)? {
+            .Committed(cr) => {
+                let entry: TrackedFile = TrackedFile {
+                    file_id: cr.file_id.clone(),
+                    path: cur_local.path.clone(),
+                    rev: cr.rev,
+                    hash_hex: cur_local.hash_hex.clone(),
+                    size: cur_local.size,
+                    mtime_ns: cur_local.mtime_ns,
+                    deleted: false,
+                    base_content: cur_local.bytes.clone(),
+                }
+                upsert_tracked_file(mut db, entry)?
+                match find_tracked_by_id(tracked, cr.file_id) {
+                    .Some(tidx) => { tracked[tidx] = entry },
+                    .None => { tracked.push(entry) },
+                }
+                if cr.seq == last_seq + 1u64 {
+                    last_seq = cr.seq
+                }
+                summary.pushed += 1u64
+                return ()
+            },
+            .Conflict(conflict) => {
+                apply_remote_record(config, conflict.latest, mut db, mut tracked, mut summary)?
+                let updated_idx_opt: Option<u64> = find_tracked_by_id(tracked, file_id)
+                let .Some(tidx) = updated_idx_opt else { return () }
+                let disk_opt: Option<Vec<u8>> = read_file_rel_if_exists(config.folder, tracked[tidx].path)?
+                let .Some(disk_bytes) = disk_opt else { return () }
+                let disk_hash: str = blake3_hex(disk_bytes.view_of())
+                if disk_hash == tracked[tidx].hash_hex {
+                    return ()
+                }
+                cur_expected = tracked[tidx].rev
+                cur_local = LocalFile {
+                    path: tracked[tidx].path.clone(),
+                    size: disk_bytes.len(),
+                    mtime_ns: cur_local.mtime_ns,
+                    hash_hex: disk_hash,
+                    bytes: disk_bytes,
+                }
+                cur_rename = .None
+                attempt += 1u64
+            },
+        }
+    }
+    fail SyncError.Transport { status: 409u16, detail: "exceeded retry limit resolving conflict for $file_id" }
+}
+
+priv fn sync_once_inner(
+    config: SyncConfig,
+    mut db: bsqlite.Database,
+) -> SyncSummary needs { std.sys.Fs, std.sys.Clock, SyncTransport, SyncCipher } fails { SyncError } {
+    let meta: ClientMeta = read_client_meta(mut db)?
+    let last_seq: u64 = meta.last_seq
+    let tracked: Vec<TrackedFile> = load_tracked_files(mut db)?
+    let summary: SyncSummary = SyncSummary {}
+
+    let pre_locals: Vec<LocalFile> = scan_local_files(config)?
+    check_mass_delete_guard(config, tracked, pre_locals)?
+
+    // Pull phase (with pruned-cursor snapshot fallback)
+    let info: VaultInfo = SyncTransport.get_info(config.vault_id)?
+    if info.pruned_before_seq > last_seq {
+        let snap: SnapshotResponse = SyncTransport.get_snapshot(config.vault_id)?
+        for rec in snap.files {
+            apply_remote_record(config, rec, mut db, mut tracked, mut summary)?
+        }
+        last_seq = snap.latest_seq
+    } else {
+        let has_more: bool = true
+        while has_more {
+            let page: ChangesResponse = SyncTransport.get_changes(config.vault_id, last_seq)?
+            for rec in page.changes {
+                apply_remote_record(config, rec, mut db, mut tracked, mut summary)?
+                if rec.seq > last_seq {
+                    last_seq = rec.seq
+                }
+            }
+            if page.changes.is_empty() && page.latest_seq > last_seq {
+                last_seq = page.latest_seq
+            }
+            has_more = page.has_more
+        }
+    }
+
+    // Re-scan local folder after pull so merges and conflict copies are pushed cleanly
+    let locals: Vec<LocalFile> = scan_local_files(config)?
+
+    // Pair pure renames (tracked live path disappeared, untracked local path has identical hash)
+    let renamed_local_to_tracked: Map<str, u64> = Map.new()
+    let renamed_tracked_ids: Set<str> = Set.new()
+    let ti: u64 = 0u64
+    while ti < tracked.len() {
+        if !tracked[ti].deleted && find_local_by_path(locals, tracked[ti].path).is_none() {
+            let li: u64 = 0u64
+            while li < locals.len() {
+                let lp: str = locals[li].path.clone()
+                let is_untracked: bool = find_tracked_live_by_path(tracked, lp).is_none()
+                let not_claimed: bool = !renamed_local_to_tracked.contains(lp)
+                if is_untracked && not_claimed && locals[li].hash_hex == tracked[ti].hash_hex {
+                    renamed_local_to_tracked.insert(move lp, ti)
+                    let _ = renamed_tracked_ids.insert(tracked[ti].file_id.clone())
+                    break
+                }
+                li += 1u64
+            }
+        }
+        ti += 1u64
+    }
+
+    let id_counter: u64 = 0u64
+    for lf in locals {
+        if renamed_local_to_tracked.lookup(lf.path) is .Some(ridx) {
+            let old_path: str = tracked[ridx].path.clone()
+            let fid: str = tracked[ridx].file_id.clone()
+            let exp_rev: u64 = tracked[ridx].rev
+            push_single_file(config, fid, exp_rev, lf, .Some(old_path), mut db, mut tracked, mut last_seq, mut summary)?
+            continue
+        }
+
+        if find_tracked_live_by_path(tracked, lf.path) is .Some(tidx) {
+            if tracked[tidx].hash_hex == lf.hash_hex {
+                continue
+            }
+            let fid: str = tracked[tidx].file_id.clone()
+            let exp_rev: u64 = tracked[tidx].rev
+            push_single_file(config, fid, exp_rev, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+            continue
+        }
+
+        // Check if a deleted tracked record exists at this path (resurrection)
+        let resurrected_idx: Option<u64> = .None
+        let k: u64 = 0u64
+        while k < tracked.len() {
+            if tracked[k].deleted && tracked[k].path == lf.path {
+                resurrected_idx = .Some(k)
+                break
+            }
+            k += 1u64
+        }
+
+        match resurrected_idx {
+            .Some(didx) => {
+                let fid: str = tracked[didx].file_id.clone()
+                let exp_rev: u64 = tracked[didx].rev
+                push_single_file(config, fid, exp_rev, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+            },
+            .None => {
+                id_counter += 1u64
+                let now_ns: i64 = std.sys.Clock.wall().ns
+                let fid: str = generate_file_id(config.device_id, lf.path, now_ns, id_counter)
+                push_single_file(config, fid, 0u64, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+            },
+        }
+    }
+
+    // Push any conflict copies generated during push 409 retries
+    let post_locals: Vec<LocalFile> = scan_local_files(config)?
+    for lf in post_locals {
+        if find_tracked_live_by_path(tracked, lf.path).is_none() {
+            id_counter += 1u64
+            let now_ns: i64 = std.sys.Clock.wall().ns
+            let fid: str = generate_file_id(config.device_id, lf.path, now_ns, id_counter)
+            push_single_file(config, fid, 0u64, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+        }
+    }
+
+    // Push local deletes
+    let di: u64 = 0u64
+    while di < tracked.len() {
+        if !tracked[di].deleted && !renamed_tracked_ids.contains(tracked[di].file_id) {
+            if find_local_by_path(post_locals, tracked[di].path).is_none() {
+                let fid: str = tracked[di].file_id.clone()
+                let del_path: str = tracked[di].path.clone()
+                let exp_rev: u64 = tracked[di].rev
+                let req: CommitRequest = CommitRequest {
+                    file_id: fid.clone(),
+                    expected_rev: exp_rev,
+                    device_id: config.device_id.clone(),
+                    path: del_path.clone(),
+                    size: 0u64,
+                    mtime_ns: 0u64,
+                    hash_hex: "",
+                    deleted: true,
+                    rename_from: .None,
+                    content_b64: "",
+                }
+                match SyncTransport.commit_revision(config.vault_id, req)? {
+                    .Committed(cr) => {
+                        let entry: TrackedFile = TrackedFile {
+                            file_id: fid,
+                            path: del_path,
+                            rev: cr.rev,
+                            hash_hex: "",
+                            size: 0u64,
+                            mtime_ns: 0u64,
+                            deleted: true,
+                            base_content: Vec.new(),
+                        }
+                        upsert_tracked_file(mut db, entry)?
+                        tracked[di] = entry
+                        if cr.seq == last_seq + 1u64 {
+                            last_seq = cr.seq
+                        }
+                        summary.pushed += 1u64
+                        summary.deleted += 1u64
+                    },
+                    .Conflict(conflict) => {
+                        apply_remote_record(config, conflict.latest, mut db, mut tracked, mut summary)?
+                    },
+                }
+            }
+        }
+        di += 1u64
+    }
+
+    write_client_meta(mut db, ClientMeta {
+        last_seq,
+        vault_id: config.vault_id.clone(),
+        device_id: config.device_id.clone(),
+        last_error: .None,
+    })?
+
+    summary.latest_seq = last_seq
+    summary
+}
+
+/// Runs one full pull-merge-push sync cycle for `config`.
+pub fn sync_once(config: SyncConfig) -> SyncSummary needs { std.sys.Fs, std.sys.Clock, SyncTransport, SyncCipher } fails { SyncError } {
+    try {
+        std.sys.Fs.make_dir_all(config.folder)?
+    } catch {
+        e => fail SyncError.Io { detail: "ensure folder '${config.folder}': $e" }
+    }
+
+    let db: bsqlite.Database = open_client_db(client_state_db_path(config.folder))?
+    defer bsqlite.Database.close(move db)
+
+    try {
+        sync_once_inner(config, mut db)?
+    } catch {
+        e => {
+            let meta: ClientMeta = read_client_meta(mut db) ?? ClientMeta {}
+            write_client_meta(mut db, ClientMeta {
+                last_seq: meta.last_seq,
+                vault_id: config.vault_id.clone(),
+                device_id: config.device_id.clone(),
+                last_error: .Some("$e"),
+            }) ?? ()
+            fail e
+        }
+    }
+}
+
+priv fn count_conflict_files_rec(root: str, rel_prefix: str, extra_ignores: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let dir_path: str = if rel_prefix.is_empty() { root.clone() } else { std.path.join(root, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir_path) ?? return 0u64
+    let count: u64 = 0u64
+    for ent in entries {
+        let rel: str = if rel_prefix.is_empty() { ent.name.clone() } else { "$rel_prefix/${ent.name}" }
+        if should_ignore(rel, extra_ignores) {
+            continue
+        }
+        match ent.kind {
+            .Dir => { count += count_conflict_files_rec(root, rel, extra_ignores) },
+            .File => {
+                if is_conflict_path(rel) {
+                    count += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    count
+}
+
+/// Reads the current local sync status from `<folder>/.bsync/state.db` without contacting the server.
+pub fn read_status(config: SyncConfig) -> SyncStatus needs { std.sys.Fs } {
+    let db_path: str = client_state_db_path(config.folder)
+    let has_db: bool = std.sys.Fs.exists(db_path) ?? false
+    let conflicts: u64 = count_conflict_files_rec(config.folder, "", config.extra_ignores)
+
+    if !has_db {
+        return SyncStatus {
+            connected: false,
+            syncing: false,
+            last_seq: 0u64,
+            tracked_files: 0u64,
+            pending_conflicts: conflicts,
+            last_error: .None,
+        }
+    }
+
+    let db_res: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(db_path)
+    match move db_res {
+        .Err(e) => SyncStatus {
+            connected: false,
+            syncing: false,
+            last_seq: 0u64,
+            tracked_files: 0u64,
+            pending_conflicts: conflicts,
+            last_error: .Some("database: $e"),
+        },
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            db.set_busy_timeout(std.time.millis(2000))
+            let meta: ClientMeta = read_client_meta(mut db) ?? ClientMeta {}
+            let live: u64 = count_live_tracked_files(mut db) ?? 0u64
+            SyncStatus {
+                connected: meta.last_error.is_none() && (meta.last_seq > 0u64 || !meta.vault_id.is_empty()),
+                syncing: false,
+                last_seq: meta.last_seq,
+                tracked_files: live,
+                pending_conflicts: conflicts,
+                last_error: meta.last_error,
+            }
+        },
+    }
+}

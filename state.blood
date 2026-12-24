@@ -1,0 +1,495 @@
+namespace bsync
+
+/// Local metadata persisted in a client's SQLite state store.
+@derive(Eq, Show)
+pub struct ClientMeta {
+    pub last_seq: u64 = 0u64,
+    pub vault_id: str = "",
+    pub device_id: str = "",
+    pub last_error: Option<str> = .None,
+}
+
+/// One file tracked in a client's SQLite state store, including `base_content` for 3-way merges.
+@derive(Eq)
+pub struct TrackedFile {
+    pub file_id: str,
+    pub path: str,
+    pub rev: u64,
+    pub hash_hex: str,
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub deleted: bool,
+    pub base_content: Vec<u8>,
+}
+
+priv fn db_err(e: bsqlite.Error) -> SyncError {
+    SyncError.Database { detail: "$e" }
+}
+
+priv fn val_to_str(cell: Option<view bsqlite.OwnedVal>) -> str {
+    match cell {
+        .Some(.Text(bytes)) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Some(.Int(v)) => "$v",
+        _ => "",
+    }
+}
+
+priv fn val_to_u64(cell: Option<view bsqlite.OwnedVal>) -> u64 {
+    match cell {
+        .Some(.Int(v)) => if v < 0i64 { 0u64 } else { v.to_u64() },
+        .Some(.Text(bytes)) => {
+            let s: str = std.text.from_utf8_lossy(bytes.view_of())
+            std.num.parse_u64(s) ?? 0u64
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn val_to_i64(cell: Option<view bsqlite.OwnedVal>) -> i64 {
+    match cell {
+        .Some(.Int(v)) => v,
+        .Some(.Text(bytes)) => {
+            let s: str = std.text.from_utf8_lossy(bytes.view_of())
+            std.num.parse_i64(s) ?? 0i64
+        },
+        _ => 0i64,
+    }
+}
+
+priv fn val_to_bytes(cell: Option<view bsqlite.OwnedVal>) -> Vec<u8> {
+    match cell {
+        .Some(.Blob(bytes)) => bytes.clone(),
+        .Some(.Text(bytes)) => bytes.clone(),
+        _ => Vec.new(),
+    }
+}
+
+priv fn text_param(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn int_param(v: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(v)
+}
+
+priv fn blob_param(move bytes: Vec<u8>) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Blob(move bytes)
+}
+
+/// Returns the default SQLite client state database path inside `folder`.
+pub fn client_state_db_path(folder: str) -> str {
+    std.path.join(std.path.join(folder, ".bsync"), "state.db")
+}
+
+/// Returns the SQLite server database path inside `data_dir`.
+pub fn server_state_db_path(data_dir: str) -> str {
+    std.path.join(data_dir, "server.db")
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { SyncError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail SyncError.Io { detail: "create directory '$parent': $e" }
+            }
+        }
+    }
+}
+
+/// Opens (or initializes) the client SQLite state database at `db_path`.
+pub fn open_client_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { SyncError } {
+    ensure_parent_dir(db_path)?
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw(db_path)?
+    } catch {
+        e => fail db_err(e)
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5000))
+    try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+    } catch {
+        _ => ()
+    }
+    try {
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS files (file_id TEXT PRIMARY KEY, path TEXT NOT NULL, rev INTEGER NOT NULL, hash_hex TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, deleted INTEGER NOT NULL, base_content BLOB NOT NULL)")?
+    } catch {
+        e => fail db_err(e)
+    }
+    db
+}
+
+/// Counts live (non-deleted) tracked files in an open client DB without loading `base_content` blobs.
+pub fn count_live_tracked_files(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { SyncError } {
+    let rows: bsqlite.RowSet = try {
+        db.query("SELECT COUNT(*) FROM files WHERE deleted = 0")?
+    } catch {
+        e => fail db_err(e)
+    }
+    if rows.len() == 0u64 {
+        return 0u64
+    }
+    val_to_u64(rows.cell(0u64, 0u64))
+}
+
+/// Reads client metadata (`last_seq`, `vault_id`, `device_id`, `last_error`) from an open client DB.
+pub fn read_client_meta(mut db: bsqlite.Database) -> ClientMeta needs { std.sys.Fs } fails { SyncError } {
+    let rows: bsqlite.RowSet = try {
+        db.query("SELECT key, value FROM meta")?
+    } catch {
+        e => fail db_err(e)
+    }
+    let meta: ClientMeta = ClientMeta {}
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let k: str = val_to_str(rows.cell(i, 0u64))
+        let v: str = val_to_str(rows.cell(i, 1u64))
+        if k == "last_seq" {
+            meta.last_seq = std.num.parse_u64(v) ?? 0u64
+        } else if k == "vault_id" {
+            meta.vault_id = v
+        } else if k == "device_id" {
+            meta.device_id = v
+        } else if k == "last_error" {
+            if v.is_empty() {
+                meta.last_error = .None
+            } else {
+                meta.last_error = .Some(v)
+            }
+        }
+        i += 1u64
+    }
+    meta
+}
+
+priv fn put_meta_kv(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { SyncError } {
+    let params: Vec<bsqlite.OwnedVal> = [text_param(key), text_param(value)]
+    try {
+        let _ = db.exec_params("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params.view_of())?
+    } catch {
+        e => fail db_err(e)
+    }
+}
+
+/// Persists client metadata into an open client DB.
+pub fn write_client_meta(mut db: bsqlite.Database, meta: ClientMeta) needs { std.sys.Fs } fails { SyncError } {
+    put_meta_kv(mut db, "last_seq", "${meta.last_seq}")?
+    put_meta_kv(mut db, "vault_id", meta.vault_id)?
+    put_meta_kv(mut db, "device_id", meta.device_id)?
+    let err_str: str = match meta.last_error {
+        .Some(msg) => msg.clone(),
+        .None => "",
+    }
+    put_meta_kv(mut db, "last_error", err_str)?
+}
+
+/// Loads all tracked files from an open client DB ordered by `path`.
+pub fn load_tracked_files(mut db: bsqlite.Database) -> Vec<TrackedFile> needs { std.sys.Fs } fails { SyncError } {
+    let rows: bsqlite.RowSet = try {
+        db.query("SELECT file_id, path, rev, hash_hex, size, mtime_ns, deleted, base_content FROM files ORDER BY path")?
+    } catch {
+        e => fail db_err(e)
+    }
+    let out: Vec<TrackedFile> = Vec.with_capacity(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let del_int: u64 = val_to_u64(rows.cell(i, 6u64))
+        out.push(TrackedFile {
+            file_id: val_to_str(rows.cell(i, 0u64)),
+            path: val_to_str(rows.cell(i, 1u64)),
+            rev: val_to_u64(rows.cell(i, 2u64)),
+            hash_hex: val_to_str(rows.cell(i, 3u64)),
+            size: val_to_u64(rows.cell(i, 4u64)),
+            mtime_ns: val_to_u64(rows.cell(i, 5u64)),
+            deleted: del_int != 0u64,
+            base_content: val_to_bytes(rows.cell(i, 7u64)),
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Inserts or updates a tracked file record in an open client DB.
+pub fn upsert_tracked_file(mut db: bsqlite.Database, f: TrackedFile) needs { std.sys.Fs } fails { SyncError } {
+    let del_int: i64 = if f.deleted { 1i64 } else { 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_param(f.file_id),
+        text_param(f.path),
+        int_param(f.rev.to_i64()),
+        text_param(f.hash_hex),
+        int_param(f.size.to_i64()),
+        int_param(f.mtime_ns.to_i64()),
+        int_param(del_int),
+        blob_param(f.base_content.clone()),
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO files (file_id, path, rev, hash_hex, size, mtime_ns, deleted, base_content) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err(e)
+    }
+}
+
+/// Opens (or initializes) the server SQLite database at `db_path`.
+pub fn open_server_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { SyncError } {
+    ensure_parent_dir(db_path)?
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw(db_path)?
+    } catch {
+        e => fail db_err(e)
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(5000))
+    try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+    } catch {
+        _ => ()
+    }
+    try {
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS vaults (vault_id TEXT PRIMARY KEY, latest_seq INTEGER NOT NULL, pruned_before_seq INTEGER NOT NULL)")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS revisions (seq INTEGER NOT NULL, vault_id TEXT NOT NULL, file_id TEXT NOT NULL, rev INTEGER NOT NULL, device_id TEXT NOT NULL, created_at INTEGER NOT NULL, deleted INTEGER NOT NULL, payload_b64 TEXT NOT NULL, hash_hex TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (vault_id, seq))")?
+        let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_revisions_vault_file ON revisions (vault_id, file_id, rev)")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS blobs (vault_id TEXT NOT NULL, hash_hex TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (vault_id, hash_hex))")?
+    } catch {
+        e => fail db_err(e)
+    }
+    db
+}
+
+priv fn ensure_vault_row(mut db: bsqlite.Database, vault_id: str) needs { std.sys.Fs } fails { SyncError } {
+    let params: Vec<bsqlite.OwnedVal> = [text_param(vault_id), int_param(0i64), int_param(0i64)]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR IGNORE INTO vaults (vault_id, latest_seq, pruned_before_seq) VALUES (?, ?, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err(e)
+    }
+}
+
+/// Returns `VaultInfo` for `vault_id`, creating the vault record if it does not yet exist.
+pub fn server_get_vault_info(mut db: bsqlite.Database, vault_id: str) -> VaultInfo needs { std.sys.Fs } fails { SyncError } {
+    ensure_vault_row(mut db, vault_id)?
+    let params: Vec<bsqlite.OwnedVal> = [text_param(vault_id)]
+    let rows: bsqlite.RowSet = try {
+        db.query_params("SELECT latest_seq, pruned_before_seq FROM vaults WHERE vault_id = ?", params.view_of())?
+    } catch {
+        e => fail db_err(e)
+    }
+    if rows.is_empty() {
+        return VaultInfo { vault_id: vault_id.clone(), latest_seq: 0u64, pruned_before_seq: 0u64 }
+    }
+    VaultInfo {
+        vault_id: vault_id.clone(),
+        latest_seq: val_to_u64(rows.cell(0u64, 0u64)),
+        pruned_before_seq: val_to_u64(rows.cell(0u64, 1u64)),
+    }
+}
+
+priv fn row_to_revision(rows: bsqlite.RowSet, idx: u64) -> RevisionRecord {
+    RevisionRecord {
+        seq: val_to_u64(rows.cell(idx, 0u64)),
+        file_id: val_to_str(rows.cell(idx, 1u64)),
+        rev: val_to_u64(rows.cell(idx, 2u64)),
+        device_id: val_to_str(rows.cell(idx, 3u64)),
+        created_at: val_to_i64(rows.cell(idx, 4u64)),
+        deleted: val_to_u64(rows.cell(idx, 5u64)) != 0u64,
+        payload_b64: val_to_str(rows.cell(idx, 6u64)),
+        hash_hex: val_to_str(rows.cell(idx, 7u64)),
+        size: val_to_u64(rows.cell(idx, 8u64)),
+    }
+}
+
+/// Lists revisions with `seq > since` up to `limit` entries for `vault_id`.
+pub fn server_get_changes(mut db: bsqlite.Database, vault_id: str, since: u64, limit: u64) -> ChangesResponse needs { std.sys.Fs } fails { SyncError } {
+    let info: VaultInfo = server_get_vault_info(mut db, vault_id)?
+    let page_limit: u64 = if limit == 0u64 { 500u64 } else { limit }
+    let fetch_limit: i64 = (page_limit + 1u64).to_i64()
+    let params: Vec<bsqlite.OwnedVal> = [text_param(vault_id), int_param(since.to_i64()), int_param(fetch_limit)]
+    let rows: bsqlite.RowSet = try {
+        db.query_params(
+            "SELECT seq, file_id, rev, device_id, created_at, deleted, payload_b64, hash_hex, size FROM revisions WHERE vault_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err(e)
+    }
+    let has_more: bool = rows.len() > page_limit
+    let count: u64 = if has_more { page_limit } else { rows.len() }
+    let changes: Vec<RevisionRecord> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        changes.push(row_to_revision(rows, i))
+        i += 1u64
+    }
+    ChangesResponse {
+        changes,
+        latest_seq: info.latest_seq,
+        has_more,
+    }
+}
+
+/// Returns the latest non-deleted revision of every file in `vault_id`.
+pub fn server_get_snapshot(mut db: bsqlite.Database, vault_id: str) -> SnapshotResponse needs { std.sys.Fs } fails { SyncError } {
+    let info: VaultInfo = server_get_vault_info(mut db, vault_id)?
+    let params: Vec<bsqlite.OwnedVal> = [text_param(vault_id)]
+    let rows: bsqlite.RowSet = try {
+        db.query_params(
+            "SELECT seq, file_id, rev, device_id, created_at, deleted, payload_b64, hash_hex, size FROM revisions WHERE vault_id = ? ORDER BY seq ASC",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err(e)
+    }
+    let latest_by_id: Map<str, RevisionRecord> = Map.new()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let rec: RevisionRecord = row_to_revision(rows, i)
+        let fid: str = rec.file_id.clone()
+        latest_by_id.insert(move fid, move rec)
+        i += 1u64
+    }
+    let files: Vec<RevisionRecord> = Vec.new()
+    for fid in latest_by_id.keys_view() {
+        if latest_by_id.lookup(fid) is .Some(rec) {
+            if !rec.deleted {
+                files.push(move rec)
+            }
+        }
+    }
+    SnapshotResponse {
+        latest_seq: info.latest_seq,
+        files,
+    }
+}
+
+/// Stores a content-addressed blob in the server SQLite database.
+pub fn server_put_blob(mut db: bsqlite.Database, vault_id: str, hash_hex: str, bytes: [u8]) needs { std.sys.Fs } fails { SyncError } {
+    if !is_valid_hash_hex(hash_hex) {
+        fail SyncError.Protocol { detail: "invalid blob hash '$hash_hex'" }
+    }
+    ensure_vault_row(mut db, vault_id)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        text_param(vault_id),
+        text_param(hash_hex),
+        blob_param(bytes.to_vec()),
+    ]
+    try {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO blobs (vault_id, hash_hex, data) VALUES (?, ?, ?)",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail db_err(e)
+    }
+}
+
+/// Fetches a content-addressed blob from the server SQLite database, or returns `None` if missing.
+pub fn server_get_blob(mut db: bsqlite.Database, vault_id: str, hash_hex: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SyncError } {
+    if !is_valid_hash_hex(hash_hex) {
+        fail SyncError.Protocol { detail: "invalid blob hash '$hash_hex'" }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [text_param(vault_id), text_param(hash_hex)]
+    let rows: bsqlite.RowSet = try {
+        db.query_params("SELECT data FROM blobs WHERE vault_id = ? AND hash_hex = ?", params.view_of())?
+    } catch {
+        e => fail db_err(e)
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(val_to_bytes(rows.cell(0u64, 0u64)))
+}
+
+/// Atomically commits a revision using compare-and-swap on `req.expected_rev`.
+/// Returns `CommitOutcome.Conflict` with the latest server revision on mismatch.
+pub fn server_commit_revision(
+    mut db: bsqlite.Database,
+    vault_id: str,
+    req: CommitRequest,
+    now_s: i64,
+) -> CommitOutcome needs { std.sys.Fs } fails { SyncError } {
+    let norm_path: str = normalize_rel_path(req.path)?
+    ensure_vault_row(mut db, vault_id)?
+
+    let latest_params: Vec<bsqlite.OwnedVal> = [text_param(vault_id), text_param(req.file_id)]
+    let latest_rows: bsqlite.RowSet = try {
+        db.query_params(
+            "SELECT seq, file_id, rev, device_id, created_at, deleted, payload_b64, hash_hex, size FROM revisions WHERE vault_id = ? AND file_id = ? ORDER BY rev DESC LIMIT 1",
+            latest_params.view_of(),
+        )?
+    } catch {
+        e => fail db_err(e)
+    }
+
+    let current_rev: u64 = if latest_rows.is_empty() { 0u64 } else { val_to_u64(latest_rows.cell(0u64, 2u64)) }
+    if current_rev != req.expected_rev {
+        if !latest_rows.is_empty() {
+            let latest: RevisionRecord = row_to_revision(latest_rows, 0u64)
+            return .Conflict(ConflictResponse { error: "revision conflict", latest })
+        }
+        fail SyncError.Protocol { detail: "expected_rev ${req.expected_rev} does not match missing file" }
+    }
+
+    if !req.deleted && !req.content_b64.is_empty() && !req.hash_hex.is_empty() {
+        let blob_bytes: Vec<u8> = base64_decode(req.content_b64)?
+        server_put_blob(mut db, vault_id, req.hash_hex, blob_bytes.view_of())?
+    }
+
+    let info: VaultInfo = server_get_vault_info(mut db, vault_id)?
+    let new_seq: u64 = info.latest_seq + 1u64
+    let new_rev: u64 = current_rev + 1u64
+    let meta: EntryMeta = EntryMeta {
+        path: norm_path,
+        size: req.size,
+        mtime_ns: req.mtime_ns,
+        hash_hex: req.hash_hex.clone(),
+        deleted: req.deleted,
+        rename_from: req.rename_from.clone(),
+    }
+    let payload_b64: str = encode_entry_meta_b64(meta)
+    let del_int: i64 = if req.deleted { 1i64 } else { 0i64 }
+
+    let upd_params: Vec<bsqlite.OwnedVal> = [int_param(new_seq.to_i64()), text_param(vault_id)]
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        int_param(new_seq.to_i64()),
+        text_param(vault_id),
+        text_param(req.file_id),
+        int_param(new_rev.to_i64()),
+        text_param(req.device_id),
+        int_param(now_s),
+        int_param(del_int),
+        text_param(payload_b64),
+        text_param(req.hash_hex),
+        int_param(req.size.to_i64()),
+    ]
+    try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec_params("UPDATE vaults SET latest_seq = ? WHERE vault_id = ?", upd_params.view_of())?
+        let _ = db.exec_params(
+            "INSERT INTO revisions (seq, vault_id, file_id, rev, device_id, created_at, deleted, payload_b64, hash_hex, size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ins_params.view_of(),
+        )?
+        let _ = db.exec("COMMIT")?
+    } catch {
+        e => {
+            let rb_note: str = match try db.exec("ROLLBACK") {
+                .Ok(_) => "",
+                .Err(re) => " (rollback: $re)",
+            }
+            fail SyncError.Database { detail: "$e$rb_note" }
+        }
+    }
+
+    .Committed(CommitResponse {
+        seq: new_seq,
+        file_id: req.file_id.clone(),
+        rev: new_rev,
+    })
+}

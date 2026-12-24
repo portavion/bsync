@@ -1,0 +1,37 @@
+namespace bsync
+
+/// Pluggable encryption boundary for file blobs and sealed payloads.
+///
+/// Every payload written to or read from `SyncTransport` passes through `SyncCipher`.
+/// Today `PlaintextCipher` is the default layer for transport-encrypted networks such as
+/// Tailscale / WireGuard, avoiding any reliance on unaudited cryptography.
+///
+/// To upgrade to end-to-end encryption without touching the sync engine, implement a
+/// custom `layer` over an audited FFI library (for example `libsodium`
+/// `crypto_aead_xchacha20poly1305_ietf`) or a future audited `std.crypto` AEAD:
+///
+/// ```blood
+/// pub layer SodiumCipher(key: [u8; 32]): bsync.SyncCipher {
+///     fn seal(data: [u8]) -> Vec<u8> fails { bsync.SyncError } { ... }
+///     fn open(data: [u8]) -> Vec<u8> fails { bsync.SyncError } { ... }
+/// }
+/// ```
+///
+/// Then wire `provide { SodiumCipher(key), ... } { bsync.sync_once(cfg)? }`.
+pub shareable service SyncCipher default PlaintextCipher {
+    /// Seals plaintext payload bytes prior to upload.
+    fn seal(data: [u8]) -> Vec<u8> fails { SyncError };
+    /// Opens sealed payload bytes after download.
+    fn open(data: [u8]) -> Vec<u8> fails { SyncError };
+}
+
+/// Pass-through cipher layer for trusted transport encryption (e.g. Tailscale / WireGuard).
+pub layer PlaintextCipher: SyncCipher {
+    fn seal(data: [u8]) -> Vec<u8> fails { SyncError } {
+        data.to_vec()
+    }
+
+    fn open(data: [u8]) -> Vec<u8> fails { SyncError } {
+        data.to_vec()
+    }
+}

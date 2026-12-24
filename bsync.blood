@@ -1,0 +1,270 @@
+namespace bsync
+
+/// Returns the current `bsync` package version.
+pub fn version() -> str { "0.1.0" }
+
+/// Returns the default config file path for `folder` (`<folder>/.bsync/config.json`).
+pub fn default_config_path(folder: str) -> str {
+    std.path.join(std.path.join(folder, ".bsync"), "config.json")
+}
+
+/// Loads a `SyncConfig` JSON file from `path`.
+pub fn load_config(path: str) -> SyncConfig needs { std.sys.Fs } fails { SyncError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail SyncError.Config { detail: "read config '$path': I/O error" },
+        std.Malformed { .. } => fail SyncError.Config { detail: "read config '$path': invalid UTF-8" },
+    }
+    try {
+        std.json.decode<SyncConfig>(text)?
+    } catch {
+        std.json.Bad { .. } => fail SyncError.Config { detail: "invalid JSON in config '$path'" }
+    }
+}
+
+/// Saves `cfg` as formatted JSON to `path`, creating parent directories as needed.
+pub fn save_config(path: str, cfg: SyncConfig) needs { std.sys.Fs } fails { SyncError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                e => fail SyncError.Io { detail: "mkdir '$parent': $e" }
+            }
+        }
+    }
+    let raw: str = std.json.encode(cfg)
+    let pretty: str = std.json.format_pretty(raw) ?? raw
+    let bytes: Vec<u8> = std.bytes.of_str(pretty)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail SyncError.Io { detail: "write config '$path': $e" }
+    }
+}
+
+/// Runs a single sync cycle over live HTTP (permitting cleartext `http://` and private/Tailscale IPs)
+/// with `PlaintextCipher`.
+pub fn sync_once_http(
+    config: SyncConfig,
+) -> SyncSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { SyncError } {
+    let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, HttpTransport(config.server_url, config.bearer_token), PlaintextCipher } {
+        sync_once(config)?
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_stdout("bsync ${version()} - standalone folder auto-sync\n\n")
+    write_stdout("Usage:\n")
+    write_stdout("  bsync init --folder <dir> --server <url> --vault <id> [--device <name>] [--token <tok>] [--config <path>]\n")
+    write_stdout("  bsync status [--config <path>] [--folder <dir>]\n")
+    write_stdout("  bsync once [--config <path>] [--folder <dir>]\n")
+    write_stdout("  bsync daemon [--config <path>] [--folder <dir>]\n")
+    write_stdout("  bsync serve --bind <host:port> --data-dir <dir> [--token <tok> | --token-file <path>]\n")
+}
+
+priv fn arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn resolve_config_path(args: Vec<str>) -> str {
+    if arg_value(args, "--config") is .Some(p) {
+        return p
+    }
+    if arg_value(args, "--folder") is .Some(f) {
+        return default_config_path(f)
+    }
+    default_config_path(".")
+}
+
+priv fn default_device_name() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOSTNAME") {
+        .Some(h) if !h.is_empty() => h,
+        _ => match std.sys.Env.var("USER") {
+            .Some(u) if !u.is_empty() => "$u-device",
+            _ => "bsync-device",
+        },
+    }
+}
+
+/// Runs the `bsync` CLI with explicit arguments (excluding argv[0]).
+/// Callable both from `bsync.main` and embedded host apps such as `fieldnotes.app`.
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.sys.Env } {
+    if args.is_empty() {
+        print_usage()
+        return 0u8
+    }
+    let cmd: str = args[0u64].clone()
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_usage()
+        return 0u8
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        write_stdout("bsync ${version()}\n")
+        return 0u8
+    }
+
+    if cmd == "init" {
+        let .Some(folder) = arg_value(args, "--folder") else {
+            std.sys.Stdio.eprintln("bsync init: missing --folder <dir>")
+            return 2u8
+        }
+        let .Some(server_url) = arg_value(args, "--server") else {
+            std.sys.Stdio.eprintln("bsync init: missing --server <url>")
+            return 2u8
+        }
+        let .Some(vault_id) = arg_value(args, "--vault") else {
+            std.sys.Stdio.eprintln("bsync init: missing --vault <id>")
+            return 2u8
+        }
+        let device_name: str = arg_value(args, "--device") ?? default_device_name()
+        let now_ns: i64 = std.sys.Clock.wall().ns
+        let dev_seed: Vec<u8> = std.bytes.of_str("$device_name|$folder|$vault_id|$now_ns")
+        let device_id: str = blake3_hex(dev_seed.view_of())[0u64..16u64].clone()
+        let bearer_token: Option<str> = arg_value(args, "--token")
+        let cfg_path: str = arg_value(args, "--config") ?? default_config_path(folder)
+
+        let cfg: SyncConfig = SyncConfig {
+            folder: folder.clone(),
+            server_url,
+            vault_id,
+            device_id,
+            device_name,
+            bearer_token,
+        }
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync init: failed to create folder '$folder': $e")
+                return 1u8
+            }
+        }
+        try {
+            save_config(cfg_path, cfg)?
+            write_stdout("initialized bsync config at $cfg_path\n")
+            return 0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync init: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if cmd == "status" {
+        let cfg_path: str = resolve_config_path(args)
+        let cfg: SyncConfig = try {
+            load_config(cfg_path)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync status: $e")
+                return 1u8
+            }
+        }
+        let st: SyncStatus = read_status(cfg)
+        write_stdout("${std.json.encode(st)}\n")
+        return 0u8
+    }
+
+    if cmd == "once" {
+        let cfg_path: str = resolve_config_path(args)
+        let cfg: SyncConfig = try {
+            load_config(cfg_path)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync once: $e")
+                return 1u8
+            }
+        }
+        try {
+            let summary: SyncSummary = sync_once_http(cfg)?
+            write_stdout("${std.json.encode(summary)}\n")
+            return 0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync once: $e")
+                return 1u8
+            }
+        }
+    }
+
+    if cmd == "daemon" {
+        let cfg_path: str = resolve_config_path(args)
+        let cfg: SyncConfig = try {
+            load_config(cfg_path)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync daemon: $e")
+                return 1u8
+            }
+        }
+        let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg), http.Call.FromClient, HttpTransport(cfg.server_url, cfg.bearer_token), PlaintextCipher } {
+            return run_daemon(cfg, .None)
+        }
+    }
+
+    if cmd == "serve" {
+        let bind: str = arg_value(args, "--bind") ?? "127.0.0.1:8787"
+        let .Some(data_dir) = arg_value(args, "--data-dir") else {
+            std.sys.Stdio.eprintln("bsync serve: missing --data-dir <dir>")
+            return 2u8
+        }
+        let token: Option<str> = match arg_value(args, "--token") {
+            .Some(t) => .Some(t),
+            .None => match arg_value(args, "--token-file") {
+                .Some(tf) => {
+                    try {
+                        let raw: str = std.sys.Fs.read_text(tf)?
+                        let trimmed: str = raw.trim()
+                        if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("bsync serve: failed to read token file '$tf': I/O error")
+                            return 1u8
+                        },
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("bsync serve: token file '$tf' is not valid UTF-8")
+                            return 1u8
+                        },
+                    }
+                },
+                .None => .None,
+            },
+        }
+        return serve(bind, data_dir, token)
+    }
+
+    std.sys.Stdio.eprintln("bsync: unknown command '$cmd'")
+    print_usage()
+    2u8
+}
+
+/// CLI entrypoint for the standalone `bsync` binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

@@ -1,0 +1,288 @@
+namespace bsync
+
+/// Vault summary returned by `GET /v1/vaults/{vault_id}/info`.
+@derive(Eq, Show, std.Json)
+pub struct VaultInfo {
+    pub vault_id: str,
+    pub latest_seq: u64,
+    pub pruned_before_seq: u64 = 0u64,
+}
+
+/// Metadata describing one synced entry version.
+@derive(Eq, Show, std.Json)
+pub struct EntryMeta {
+    pub path: str,
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub hash_hex: str,
+    pub deleted: bool,
+    pub rename_from: Option<str> = .None,
+}
+
+/// One revision in a vault's monotonic sequence log.
+@derive(Eq, Show, std.Json)
+pub struct RevisionRecord {
+    pub seq: u64,
+    pub file_id: str,
+    pub rev: u64,
+    pub device_id: str,
+    pub created_at: i64,
+    pub deleted: bool,
+    pub payload_b64: str,
+    pub hash_hex: str,
+    pub size: u64,
+}
+
+/// Incremental change page returned by `GET /v1/vaults/{vault_id}/changes?since=<seq>`.
+@derive(Eq, Show, std.Json)
+pub struct ChangesResponse {
+    pub changes: Vec<RevisionRecord>,
+    pub latest_seq: u64,
+    pub has_more: bool,
+}
+
+/// Latest live revision of every file in a vault, used for full resync.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotResponse {
+    pub latest_seq: u64,
+    pub files: Vec<RevisionRecord>,
+}
+
+/// Request body for `POST /v1/vaults/{vault_id}/revisions`.
+@derive(Eq, Show, std.Json)
+pub struct CommitRequest {
+    pub file_id: str,
+    pub expected_rev: u64,
+    pub device_id: str = "",
+    pub path: str,
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub hash_hex: str,
+    pub deleted: bool,
+    pub rename_from: Option<str> = .None,
+    pub content_b64: str,
+}
+
+/// Success response body for `POST /v1/vaults/{vault_id}/revisions`.
+@derive(Eq, Show, std.Json)
+pub struct CommitResponse {
+    pub seq: u64,
+    pub file_id: str,
+    pub rev: u64,
+}
+
+/// HTTP 409 conflict body carrying the server's latest revision for `file_id`.
+@derive(Eq, Show, std.Json)
+pub struct ConflictResponse {
+    pub error: str,
+    pub latest: RevisionRecord,
+}
+
+/// Outcome of a compare-and-swap revision commit.
+@derive(Eq, Show)
+pub enum CommitOutcome {
+    Committed(CommitResponse),
+    Conflict(ConflictResponse),
+}
+
+/// Summary counters produced by one `sync_once` cycle.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SyncSummary {
+    pub pulled: u64 = 0u64,
+    pub pushed: u64 = 0u64,
+    pub merged: u64 = 0u64,
+    pub conflicts: u64 = 0u64,
+    pub deleted: u64 = 0u64,
+    pub latest_seq: u64 = 0u64,
+}
+
+/// Response body for `GET /v1/health`.
+@derive(Eq, Show, std.Json)
+pub struct HealthResponse {
+    pub status: str,
+    pub version: str,
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Encodes raw bytes as lowercase hexadecimal.
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    let i: u64 = 0u64
+    while i < data.len {
+        let b: u8 = data[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 15u8))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes the lowercase 64-character hexadecimal BLAKE3 digest of `data`.
+pub fn blake3_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.hash.blake3(data)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b: u8 = digest[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 15u8))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Validates that `s` is a 64-character hexadecimal digest.
+pub fn is_valid_hash_hex(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn b64_enc_char(v: u8) -> u8 {
+    if v < 26u8 {
+        65u8 + v
+    } else if v < 52u8 {
+        97u8 + (v - 26u8)
+    } else if v < 62u8 {
+        48u8 + (v - 52u8)
+    } else if v == 62u8 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+priv fn b64_dec_val(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 {
+        .Some(b - 65u8)
+    } else if b >= 97u8 && b <= 122u8 {
+        .Some(b - 97u8 + 26u8)
+    } else if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8 + 52u8)
+    } else if b == 43u8 {
+        .Some(62u8)
+    } else if b == 47u8 {
+        .Some(63u8)
+    } else {
+        .None
+    }
+}
+
+/// Encodes `data` using standard Base64 with `=` padding.
+pub fn base64_encode(data: [u8]) -> str {
+    let n: u64 = data.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let b0: u8 = data[i]
+        let b1: u8 = data[i + 1u64]
+        let b2: u8 = data[i + 2u64]
+        out.push_byte(b64_enc_char(b0 >> 2u8))
+        out.push_byte(b64_enc_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(b64_enc_char(((b1 & 15u8) << 2u8) | (b2 >> 6u8)))
+        out.push_byte(b64_enc_char(b2 & 63u8))
+        i += 3u64
+    }
+    let rem: u64 = n - i
+    if rem == 1u64 {
+        let b0: u8 = data[i]
+        out.push_byte(b64_enc_char(b0 >> 2u8))
+        out.push_byte(b64_enc_char((b0 & 3u8) << 4u8))
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if rem == 2u64 {
+        let b0: u8 = data[i]
+        let b1: u8 = data[i + 1u64]
+        out.push_byte(b64_enc_char(b0 >> 2u8))
+        out.push_byte(b64_enc_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
+        out.push_byte(b64_enc_char((b1 & 15u8) << 2u8))
+        out.push_byte(61u8)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decodes a standard Base64 string into bytes.
+pub fn base64_decode(s: str) -> Vec<u8> fails { SyncError } {
+    if s.is_empty() {
+        return Vec.new()
+    }
+    if s.len() % 4u64 != 0u64 {
+        fail SyncError.Protocol { detail: "invalid base64 length" }
+    }
+    let out: Vec<u8> = Vec.with_capacity((s.len() / 4u64) * 3u64)
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let c0: u8 = s.byte(i)
+        let c1: u8 = s.byte(i + 1u64)
+        let c2: u8 = s.byte(i + 2u64)
+        let c3: u8 = s.byte(i + 3u64)
+
+        let .Some(v0) = b64_dec_val(c0) else {
+            fail SyncError.Protocol { detail: "invalid base64 character" }
+        }
+        let .Some(v1) = b64_dec_val(c1) else {
+            fail SyncError.Protocol { detail: "invalid base64 character" }
+        }
+        out.push((v0 << 2u8) | (v1 >> 4u8))
+
+        if c2 == 61u8 {
+            if c3 != 61u8 || i + 4u64 != n {
+                fail SyncError.Protocol { detail: "invalid base64 padding" }
+            }
+            break
+        }
+        let .Some(v2) = b64_dec_val(c2) else {
+            fail SyncError.Protocol { detail: "invalid base64 character" }
+        }
+        out.push(((v1 & 15u8) << 4u8) | (v2 >> 2u8))
+
+        if c3 == 61u8 {
+            if i + 4u64 != n {
+                fail SyncError.Protocol { detail: "invalid base64 padding" }
+            }
+            break
+        }
+        let .Some(v3) = b64_dec_val(c3) else {
+            fail SyncError.Protocol { detail: "invalid base64 character" }
+        }
+        out.push(((v2 & 3u8) << 6u8) | v3)
+        i += 4u64
+    }
+    out
+}
+
+/// Encodes `EntryMeta` as Base64-wrapped JSON for `RevisionRecord.payload_b64`.
+pub fn encode_entry_meta_b64(meta: EntryMeta) -> str {
+    let json: str = std.json.encode(meta)
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    base64_encode(bytes.view_of())
+}
+
+/// Decodes `EntryMeta` from `RevisionRecord.payload_b64`.
+pub fn decode_entry_meta_b64(payload_b64: str) -> EntryMeta fails { SyncError } {
+    let bytes: Vec<u8> = base64_decode(payload_b64)?
+    let text: str = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail SyncError.Protocol { detail: "entry metadata is not valid UTF-8" }
+    }
+    try {
+        std.json.decode<EntryMeta>(text)?
+    } catch {
+        std.json.Bad { .. } => fail SyncError.Protocol { detail: "entry metadata is not valid JSON" }
+    }
+}

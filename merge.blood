@@ -1,0 +1,339 @@
+namespace bsync
+
+/// Result of a line-based 3-way text merge.
+///
+/// Overlapping edits never inject conflict markers into the document; instead `Conflict`
+/// returns the remote text as `merged` and preserves the local text verbatim in `conflict_copy`.
+@derive(Eq, Show)
+pub enum MergeOutcome {
+    Clean(str),
+    Conflict { merged: str, conflict_copy: str },
+}
+
+priv struct Hunk {
+    base_start: u64,
+    base_end: u64,
+    lines: Vec<str>,
+}
+
+priv fn split_lines_keep_ending(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    while i < n {
+        if text.byte(i) == 10u8 {
+            out.push(text[start..(i + 1u64)].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+priv fn lines_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn compute_hunks(base: Vec<str>, side: Vec<str>) -> Vec<Hunk> {
+    let n: u64 = base.len()
+    let m: u64 = side.len()
+    let cols: u64 = m + 1u64
+    let total: u64 = (n + 1u64) * cols
+    let dp: Vec<u64> = Vec.with_capacity(total)
+    let k: u64 = 0u64
+    while k < total {
+        dp.push(0u64)
+        k += 1u64
+    }
+
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let j: u64 = m
+        while j > 0u64 {
+            j -= 1u64
+            let idx: u64 = i * cols + j
+            if base[i] == side[j] {
+                dp[idx] = dp[(i + 1u64) * cols + (j + 1u64)] + 1u64
+            } else {
+                let down: u64 = dp[(i + 1u64) * cols + j]
+                let right: u64 = dp[i * cols + (j + 1u64)]
+                dp[idx] = if down >= right { down } else { right }
+            }
+        }
+    }
+
+    let hunks: Vec<Hunk> = Vec.new()
+    let bi: u64 = 0u64
+    let si: u64 = 0u64
+
+    while bi < n || si < m {
+        if bi < n && si < m && base[bi] == side[si] {
+            bi += 1u64
+            si += 1u64
+            continue
+        }
+        let b_start: u64 = bi
+        let repl: Vec<str> = Vec.new()
+        while bi < n || si < m {
+            if bi < n && si < m && base[bi] == side[si] {
+                break
+            }
+            let take_base: bool = if bi < n && si < m {
+                dp[(bi + 1u64) * cols + si] >= dp[bi * cols + (si + 1u64)]
+            } else {
+                bi < n
+            }
+            if take_base {
+                bi += 1u64
+            } else {
+                repl.push(side[si].clone())
+                si += 1u64
+            }
+        }
+        hunks.push(Hunk { base_start: b_start, base_end: bi, lines: move repl })
+    }
+
+    hunks
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for line in lines {
+        out.push_str(line)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Performs a pure Blood line-based 3-way merge of `local` and `remote` against `base`.
+/// Non-overlapping edits merge cleanly; overlapping edits yield `MergeOutcome.Conflict`
+/// with zero data loss and without inserting conflict markers.
+pub fn merge_text(base: str, local: str, remote: str) -> MergeOutcome {
+    if local == remote {
+        return .Clean(local.clone())
+    }
+    if local == base {
+        return .Clean(remote.clone())
+    }
+    if remote == base {
+        return .Clean(local.clone())
+    }
+
+    let base_lines: Vec<str> = split_lines_keep_ending(base)
+    let local_lines: Vec<str> = split_lines_keep_ending(local)
+    let remote_lines: Vec<str> = split_lines_keep_ending(remote)
+
+    let l_hunks: Vec<Hunk> = compute_hunks(base_lines, local_lines)
+    let r_hunks: Vec<Hunk> = compute_hunks(base_lines, remote_lines)
+
+    let out: Vec<str> = Vec.new()
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    let cursor: u64 = 0u64
+    let n: u64 = base_lines.len()
+
+    while li < l_hunks.len() || ri < r_hunks.len() {
+        let has_l: bool = li < l_hunks.len()
+        let has_r: bool = ri < r_hunks.len()
+
+        let next_start: u64 = if has_l && has_r {
+            if l_hunks[li].base_start <= r_hunks[ri].base_start {
+                l_hunks[li].base_start
+            } else {
+                r_hunks[ri].base_start
+            }
+        } else if has_l {
+            l_hunks[li].base_start
+        } else {
+            r_hunks[ri].base_start
+        }
+
+        while cursor < next_start && cursor < n {
+            out.push(base_lines[cursor].clone())
+            cursor += 1u64
+        }
+
+        if has_l && !has_r {
+            for s in l_hunks[li].lines {
+                out.push(s.clone())
+            }
+            cursor = l_hunks[li].base_end
+            li += 1u64
+            continue
+        }
+        if !has_l && has_r {
+            for s in r_hunks[ri].lines {
+                out.push(s.clone())
+            }
+            cursor = r_hunks[ri].base_end
+            ri += 1u64
+            continue
+        }
+
+        let lh_start: u64 = l_hunks[li].base_start
+        let lh_end: u64 = l_hunks[li].base_end
+        let rh_start: u64 = r_hunks[ri].base_start
+        let rh_end: u64 = r_hunks[ri].base_end
+
+        if lh_end < rh_start || (lh_end == rh_start && lh_start < lh_end && rh_start < rh_end) {
+            for s in l_hunks[li].lines {
+                out.push(s.clone())
+            }
+            cursor = lh_end
+            li += 1u64
+            continue
+        }
+        if rh_end < lh_start || (rh_end == lh_start && rh_start < rh_end && lh_start < lh_end) {
+            for s in r_hunks[ri].lines {
+                out.push(s.clone())
+            }
+            cursor = rh_end
+            ri += 1u64
+            continue
+        }
+
+        if lh_start == rh_start && lh_end == rh_end && lines_equal(l_hunks[li].lines, r_hunks[ri].lines) {
+            for s in l_hunks[li].lines {
+                out.push(s.clone())
+            }
+            cursor = lh_end
+            li += 1u64
+            ri += 1u64
+            continue
+        }
+
+        return .Conflict { merged: remote.clone(), conflict_copy: local.clone() }
+    }
+
+    while cursor < n {
+        out.push(base_lines[cursor].clone())
+        cursor += 1u64
+    }
+
+    .Clean(join_lines(out))
+}
+
+priv fn sanitize_label(value: str, fallback: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len())
+    let last_dash: bool = false
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+        if ok {
+            out.push_byte(b)
+            last_dash = false
+        } else if !last_dash && out.len() > 0u64 {
+            out.push_byte(45u8)
+            last_dash = true
+        }
+        i += 1u64
+    }
+    let raw: str = std.text.from_utf8_lossy(out.view_of())
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && raw.byte(start) == 45u8 {
+        start += 1u64
+    }
+    while end > start && raw.byte(end - 1u64) == 45u8 {
+        end -= 1u64
+    }
+    if start >= end {
+        return fallback.clone()
+    }
+    raw[start..end].clone()
+}
+
+priv fn last_byte_index(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Builds a deterministic conflict copy path preserving directory and file extension,
+/// for example `dir/note.conflict-laptop-20261224-114500.md`.
+pub fn conflict_path(rel_path: str, device_id: str, stamp: str) -> str {
+    let dev: str = sanitize_label(device_id, "device")
+    let ts: str = sanitize_label(stamp, "0")
+
+    let dir_opt: Option<str> = match last_byte_index(rel_path, 47u8) {
+        .Some(idx) if idx > 0u64 && idx + 1u64 < rel_path.len() => .Some(rel_path[0u64..idx].clone()),
+        _ => .None,
+    }
+    let leaf: str = match last_byte_index(rel_path, 47u8) {
+        .Some(idx) if idx + 1u64 < rel_path.len() => rel_path[(idx + 1u64)..rel_path.len()].clone(),
+        _ => rel_path.clone(),
+    }
+
+    let copy_leaf: str = match last_byte_index(leaf, 46u8) {
+        .Some(dot) if dot > 0u64 && dot + 1u64 < leaf.len() => {
+            let stem: str = leaf[0u64..dot].clone()
+            let ext: str = leaf[(dot + 1u64)..leaf.len()].clone()
+            "$stem.conflict-$dev-$ts.$ext"
+        },
+        _ => "$leaf.conflict-$dev-$ts",
+    }
+
+    match dir_opt {
+        .Some(dir) => "$dir/$copy_leaf",
+        .None => copy_leaf,
+    }
+}
+
+/// Returns whether `rel_path` is a bsync conflict copy filename.
+pub fn is_conflict_path(rel_path: str) -> bool {
+    let leaf: str = path_leaf(rel_path)
+    leaf.contains(".conflict-")
+}
+
+/// Returns whether `path` and `bytes` are eligible for line-based 3-way text merge.
+/// Structured JSON/canvas files, binary extensions, NUL bytes, and invalid UTF-8 return `false`.
+pub fn is_plain_text(path: str, bytes: [u8]) -> bool {
+    let leaf: str = std.text.ascii_lower_str(path_leaf(path))
+    match last_byte_index(leaf, 46u8) {
+        .Some(dot) if dot > 0u64 && dot + 1u64 < leaf.len() => {
+            let ext: str = leaf[(dot + 1u64)..leaf.len()].clone()
+            if ext == "json" || ext == "canvas" || ext == "bin" || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "pdf" || ext == "zip" || ext == "gz" || ext == "tar" || ext == "db" || ext == "sqlite" || ext == "wasm" || ext == "o" || ext == "so" || ext == "dylib" || ext == "exe" {
+                return false
+            }
+        },
+        _ => (),
+    }
+
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+
+    try {
+        std.bytes.validate_utf8(bytes)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
