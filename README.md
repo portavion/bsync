@@ -1,6 +1,6 @@
 # bsync
 
-Standalone, publishable Blood folder auto-sync package for syncing directories across machines (for example over Tailscale / WireGuard), with SQLite state persistence (`bsqlite`), pure-Blood 3-way text merge, lossless conflict preservation, mass-delete protection, and a pluggable `SyncCipher` seam for end-to-end encryption.
+Standalone, publishable Blood folder auto-sync package for syncing directories across machines (for example over Tailscale / WireGuard), with zero-lock flat-file JSON/JSONL state and content-addressed BLAKE3 blob storage, pure-Blood 3-way text merge, lossless conflict preservation, mass-delete protection, and a pluggable `SyncCipher` seam for end-to-end encryption.
 
 ## Features
 
@@ -8,7 +8,9 @@ Standalone, publishable Blood folder auto-sync package for syncing directories a
 - **Pure-Blood 3-way text merge**: Disjoint line edits merge cleanly without conflict markers; overlapping edits and binary/JSON collisions never lose data and preserve the local version in a deterministic conflict copy (`dir/note.conflict-<device>-<stamp>.md`).
 - **Compare-and-swap (CAS) revisions**: Optimistic `expected_rev` commits return `409 Conflict` with the server's latest revision so clients pull, merge, and converge automatically.
 - **Safety guards**: Path traversal/control-char/Windows-drive rejection, built-in & custom ignore rules, atomic temp-file + rename writes, case-only rename support, cursor resync on pruned history, and mass-delete protection.
-- **SQLite state (`bsqlite`)**: Client tracks `last_seq`, revisions, and `base_content` for 3-way merges; server stores vaults, monotonic revision logs, and content-addressed BLAKE3 blobs.
+- **Zero-SQLite flat-file + content-addressed blob storage**:
+  - **Client (`<folder>/.bsync/`)**: `state.json` (written atomically via `.tmp` + rename) stores only compact file metadata and `base_hash` pointers, while common-ancestor snapshots live under `bases/<hash_hex>` and are read lazily only when a 3-way merge runs. `read_status()` reads only `state.json` with zero locks and zero blob I/O.
+  - **Server (`<data_dir>/`)**: Content-addressed blobs live at `blobs/<first2hex>/<hash_hex>` (deduplicated, idempotent O(1) writes); each vault stores `vaults/<vault_id>/meta.json` and append-only `vaults/<vault_id>/revisions.jsonl` with strict `vault_id` and hex-hash path validation.
 - **Live watcher daemon (`watch`)**: Recursive filesystem watching with burst debouncing plus periodic fallback polling.
 - **Deterministic testing & formal verification**: `MemTransport` + `std.sys.MemFs` multi-device convergence tests plus exhaustive finite-state model checking via `pkg/verify`.
 
@@ -17,7 +19,7 @@ Standalone, publishable Blood folder auto-sync package for syncing directories a
 Add via Git tag:
 
 ```sh
-blood pkg add github:portavion/bsync@v0.1.0 \
+blood pkg add github:portavion/bsync@v0.2.0 \
   --caps Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio \
   --allow-ffi
 ```
@@ -31,7 +33,7 @@ Package {
     deps: [
         Dep {
             name: "bsync"
-            source: .Git { url: "https://github.com/portavion/bsync.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/portavion/bsync.git", tag: "v0.2.0" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -92,7 +94,7 @@ This writes `~/Notes/.bsync/config.json`.
 
 All `/v1/vaults/*` endpoints accept `Authorization: Bearer <token>` when the server is configured with a token:
 
-- `GET /v1/health` — liveness probe (`{"status":"ok","version":"0.1.0"}`)
+- `GET /v1/health` — liveness probe (`{"status":"ok","version":"0.2.0"}`)
 - `GET /v1/vaults/{vault_id}/info` — `VaultInfo` (`latest_seq`, `pruned_before_seq`)
 - `GET /v1/vaults/{vault_id}/changes?since=<seq>&limit=<n>` — `ChangesResponse`
 - `GET /v1/vaults/{vault_id}/snapshot` — `SnapshotResponse` (latest live revision of each file)

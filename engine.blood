@@ -500,7 +500,7 @@ priv fn generate_file_id(device_id: str, path: str, now_ns: i64, seq_hint: u64) 
     digest[0u64..32u64].clone()
 }
 
-priv fn find_tracked_by_id(tracked: Vec<TrackedFile>, file_id: str) -> Option<u64> {
+priv fn find_tracked_by_id(tracked: Vec<TrackedFileMeta>, file_id: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < tracked.len() {
         if tracked[i].file_id == file_id {
@@ -511,7 +511,7 @@ priv fn find_tracked_by_id(tracked: Vec<TrackedFile>, file_id: str) -> Option<u6
     .None
 }
 
-priv fn find_tracked_live_by_path(tracked: Vec<TrackedFile>, path: str) -> Option<u64> {
+priv fn find_tracked_live_by_path(tracked: Vec<TrackedFileMeta>, path: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < tracked.len() {
         if !tracked[i].deleted && tracked[i].path == path {
@@ -545,7 +545,7 @@ priv fn find_local_case_collision(locals: Vec<LocalFile>, path: str) -> Option<u
     .None
 }
 
-priv fn check_mass_delete_guard(config: SyncConfig, tracked: Vec<TrackedFile>, locals: Vec<LocalFile>) fails { SyncError } {
+priv fn check_mass_delete_guard(config: SyncConfig, tracked: Vec<TrackedFileMeta>, locals: Vec<LocalFile>) fails { SyncError } {
     let tracked_live: u64 = 0u64
     let missing_count: u64 = 0u64
     let untracked_hashes: Map<str, u64> = Map.new()
@@ -583,8 +583,7 @@ priv fn check_mass_delete_guard(config: SyncConfig, tracked: Vec<TrackedFile>, l
 priv fn apply_remote_record(
     config: SyncConfig,
     rec: RevisionRecord,
-    mut db: bsqlite.Database,
-    mut tracked: Vec<TrackedFile>,
+    mut tracked: Vec<TrackedFileMeta>,
     mut summary: SyncSummary,
 ) needs { std.sys.Fs, std.sys.Clock, SyncTransport, SyncCipher } fails { SyncError } {
     let meta: EntryMeta = decode_entry_meta_b64(rec.payload_b64)?
@@ -605,7 +604,7 @@ priv fn apply_remote_record(
                     let disk_hash: str = blake3_hex(disk_bytes.view_of())
                     if disk_hash == old_hash {
                         remove_file_rel_if_exists(config.folder, old_path)?
-                        let updated: TrackedFile = TrackedFile {
+                        let updated: TrackedFileMeta = TrackedFileMeta {
                             file_id: rec.file_id.clone(),
                             path: remote_path,
                             rev: rec.rev,
@@ -613,15 +612,14 @@ priv fn apply_remote_record(
                             size: 0u64,
                             mtime_ns: meta.mtime_ns,
                             deleted: true,
-                            base_content: Vec.new(),
+                            base_hash: "",
                         }
-                        upsert_tracked_file(mut db, updated)?
                         tracked[idx] = updated
                         summary.deleted += 1u64
                         summary.pulled += 1u64
                     } else {
                         // Edit vs delete: local edit wins; advance rev so push resurrects cleanly.
-                        let updated: TrackedFile = TrackedFile {
+                        let updated: TrackedFileMeta = TrackedFileMeta {
                             file_id: rec.file_id.clone(),
                             path: old_path,
                             rev: rec.rev,
@@ -629,15 +627,14 @@ priv fn apply_remote_record(
                             size: 0u64,
                             mtime_ns: meta.mtime_ns,
                             deleted: true,
-                            base_content: Vec.new(),
+                            base_hash: "",
                         }
-                        upsert_tracked_file(mut db, updated)?
                         tracked[idx] = updated
                         summary.pulled += 1u64
                     }
                 },
                 .None => {
-                    let updated: TrackedFile = TrackedFile {
+                    let updated: TrackedFileMeta = TrackedFileMeta {
                         file_id: rec.file_id.clone(),
                         path: remote_path,
                         rev: rec.rev,
@@ -645,9 +642,8 @@ priv fn apply_remote_record(
                         size: 0u64,
                         mtime_ns: meta.mtime_ns,
                         deleted: true,
-                        base_content: Vec.new(),
+                        base_hash: "",
                     }
-                    upsert_tracked_file(mut db, updated)?
                     tracked[idx] = updated
                     summary.pulled += 1u64
                 },
@@ -657,9 +653,10 @@ priv fn apply_remote_record(
 
         let sealed: Vec<u8> = SyncTransport.get_blob(config.vault_id, rec.hash_hex)?
         let remote_bytes: Vec<u8> = SyncCipher.open(sealed.view_of())?
+        let base_hash: str = blake3_hex(remote_bytes.view_of())
         let old_path: str = tracked[idx].path.clone()
         let old_hash: str = tracked[idx].hash_hex.clone()
-        let base_bytes: Vec<u8> = tracked[idx].base_content.clone()
+        let prev_base_hash: str = tracked[idx].base_hash.clone()
         let was_deleted: bool = tracked[idx].deleted
 
         let local_bytes_opt: Option<Vec<u8>> = if !was_deleted {
@@ -690,7 +687,8 @@ priv fn apply_remote_record(
                 }
             }
             write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
-            let updated: TrackedFile = TrackedFile {
+            write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+            let updated: TrackedFileMeta = TrackedFileMeta {
                 file_id: rec.file_id.clone(),
                 path: remote_path,
                 rev: rec.rev,
@@ -698,9 +696,8 @@ priv fn apply_remote_record(
                 size: remote_bytes.len(),
                 mtime_ns: meta.mtime_ns,
                 deleted: false,
-                base_content: remote_bytes,
+                base_hash,
             }
-            upsert_tracked_file(mut db, updated)?
             tracked[idx] = updated
             summary.pulled += 1u64
             return ()
@@ -716,7 +713,8 @@ priv fn apply_remote_record(
                 remove_file_rel_if_exists(config.folder, old_path)?
                 write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
             }
-            let updated: TrackedFile = TrackedFile {
+            write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+            let updated: TrackedFileMeta = TrackedFileMeta {
                 file_id: rec.file_id.clone(),
                 path: remote_path,
                 rev: rec.rev,
@@ -724,9 +722,8 @@ priv fn apply_remote_record(
                 size: remote_bytes.len(),
                 mtime_ns: meta.mtime_ns,
                 deleted: false,
-                base_content: remote_bytes,
+                base_hash,
             }
-            upsert_tracked_file(mut db, updated)?
             tracked[idx] = updated
             summary.pulled += 1u64
             return ()
@@ -736,6 +733,7 @@ priv fn apply_remote_record(
             remove_file_rel_if_exists(config.folder, old_path)?
         }
 
+        let base_bytes: Vec<u8> = read_base_blob(config.folder, prev_base_hash)?
         let can_text_merge: bool = is_plain_text(remote_path, local_bytes.view_of())
             && is_plain_text(remote_path, remote_bytes.view_of())
             && is_plain_text(remote_path, base_bytes.view_of())
@@ -748,7 +746,8 @@ priv fn apply_remote_record(
                 .Clean(merged) => {
                     let merged_bytes: Vec<u8> = std.bytes.of_str(merged)
                     write_file_atomic_rel(config.folder, remote_path, merged_bytes.view_of())?
-                    let updated: TrackedFile = TrackedFile {
+                    write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+                    let updated: TrackedFileMeta = TrackedFileMeta {
                         file_id: rec.file_id.clone(),
                         path: remote_path,
                         rev: rec.rev,
@@ -756,9 +755,8 @@ priv fn apply_remote_record(
                         size: remote_bytes.len(),
                         mtime_ns: meta.mtime_ns,
                         deleted: false,
-                        base_content: remote_bytes,
+                        base_hash,
                     }
-                    upsert_tracked_file(mut db, updated)?
                     tracked[idx] = updated
                     summary.merged += 1u64
                     summary.pulled += 1u64
@@ -770,7 +768,8 @@ priv fn apply_remote_record(
                     let copy_rel: str = choose_conflict_path(config, remote_path, stamp)
                     write_file_atomic_rel(config.folder, remote_path, merged_bytes.view_of())?
                     write_file_atomic_rel(config.folder, copy_rel, copy_bytes.view_of())?
-                    let updated: TrackedFile = TrackedFile {
+                    write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+                    let updated: TrackedFileMeta = TrackedFileMeta {
                         file_id: rec.file_id.clone(),
                         path: remote_path,
                         rev: rec.rev,
@@ -778,9 +777,8 @@ priv fn apply_remote_record(
                         size: remote_bytes.len(),
                         mtime_ns: meta.mtime_ns,
                         deleted: false,
-                        base_content: remote_bytes,
+                        base_hash,
                     }
-                    upsert_tracked_file(mut db, updated)?
                     tracked[idx] = updated
                     summary.conflicts += 1u64
                     summary.pulled += 1u64
@@ -792,7 +790,8 @@ priv fn apply_remote_record(
         let copy_rel: str = choose_conflict_path(config, remote_path, stamp)
         write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
         write_file_atomic_rel(config.folder, copy_rel, local_bytes.view_of())?
-        let updated: TrackedFile = TrackedFile {
+        write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+        let updated: TrackedFileMeta = TrackedFileMeta {
             file_id: rec.file_id.clone(),
             path: remote_path,
             rev: rec.rev,
@@ -800,18 +799,16 @@ priv fn apply_remote_record(
             size: remote_bytes.len(),
             mtime_ns: meta.mtime_ns,
             deleted: false,
-            base_content: remote_bytes,
+            base_hash,
         }
-        upsert_tracked_file(mut db, updated)?
         tracked[idx] = updated
         summary.conflicts += 1u64
         summary.pulled += 1u64
         return ()
     }
 
-    // Untracked remote file_id
     if rec.deleted {
-        let rec_tracked: TrackedFile = TrackedFile {
+        let rec_tracked: TrackedFileMeta = TrackedFileMeta {
             file_id: rec.file_id.clone(),
             path: remote_path,
             rev: rec.rev,
@@ -819,15 +816,15 @@ priv fn apply_remote_record(
             size: 0u64,
             mtime_ns: meta.mtime_ns,
             deleted: true,
-            base_content: Vec.new(),
+            base_hash: "",
         }
-        upsert_tracked_file(mut db, rec_tracked)?
         tracked.push(rec_tracked)
         return ()
     }
 
     let sealed: Vec<u8> = SyncTransport.get_blob(config.vault_id, rec.hash_hex)?
     let remote_bytes: Vec<u8> = SyncCipher.open(sealed.view_of())?
+    let base_hash: str = blake3_hex(remote_bytes.view_of())
 
     // Check for case-only collision against an existing local file with a different path casing.
     let current_locals: Vec<LocalFile> = scan_local_files(config)?
@@ -837,7 +834,8 @@ priv fn apply_remote_record(
         write_file_atomic_rel(config.folder, copy_rel, colliding.bytes.view_of())?
         remove_file_rel_if_exists(config.folder, colliding.path)?
         write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
-        let rec_tracked: TrackedFile = TrackedFile {
+        write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+        let rec_tracked: TrackedFileMeta = TrackedFileMeta {
             file_id: rec.file_id.clone(),
             path: remote_path,
             rev: rec.rev,
@@ -845,9 +843,8 @@ priv fn apply_remote_record(
             size: remote_bytes.len(),
             mtime_ns: meta.mtime_ns,
             deleted: false,
-            base_content: remote_bytes,
+            base_hash,
         }
-        upsert_tracked_file(mut db, rec_tracked)?
         tracked.push(rec_tracked)
         summary.conflicts += 1u64
         summary.pulled += 1u64
@@ -858,7 +855,8 @@ priv fn apply_remote_record(
     match existing_opt {
         .None => {
             write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
-            let rec_tracked: TrackedFile = TrackedFile {
+            write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+            let rec_tracked: TrackedFileMeta = TrackedFileMeta {
                 file_id: rec.file_id.clone(),
                 path: remote_path,
                 rev: rec.rev,
@@ -866,16 +864,16 @@ priv fn apply_remote_record(
                 size: remote_bytes.len(),
                 mtime_ns: meta.mtime_ns,
                 deleted: false,
-                base_content: remote_bytes,
+                base_hash,
             }
-            upsert_tracked_file(mut db, rec_tracked)?
             tracked.push(rec_tracked)
             summary.pulled += 1u64
         },
         .Some(local_bytes) => {
             let local_hash: str = blake3_hex(local_bytes.view_of())
             if local_hash == rec.hash_hex {
-                let rec_tracked: TrackedFile = TrackedFile {
+                write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+                let rec_tracked: TrackedFileMeta = TrackedFileMeta {
                     file_id: rec.file_id.clone(),
                     path: remote_path,
                     rev: rec.rev,
@@ -883,16 +881,16 @@ priv fn apply_remote_record(
                     size: remote_bytes.len(),
                     mtime_ns: meta.mtime_ns,
                     deleted: false,
-                    base_content: remote_bytes,
+                    base_hash,
                 }
-                upsert_tracked_file(mut db, rec_tracked)?
                 tracked.push(rec_tracked)
                 summary.pulled += 1u64
             } else {
                 let copy_rel: str = choose_conflict_path(config, remote_path, stamp)
                 write_file_atomic_rel(config.folder, remote_path, remote_bytes.view_of())?
                 write_file_atomic_rel(config.folder, copy_rel, local_bytes.view_of())?
-                let rec_tracked: TrackedFile = TrackedFile {
+                write_base_blob(config.folder, base_hash, remote_bytes.view_of())?
+                let rec_tracked: TrackedFileMeta = TrackedFileMeta {
                     file_id: rec.file_id.clone(),
                     path: remote_path,
                     rev: rec.rev,
@@ -900,9 +898,8 @@ priv fn apply_remote_record(
                     size: remote_bytes.len(),
                     mtime_ns: meta.mtime_ns,
                     deleted: false,
-                    base_content: remote_bytes,
+                    base_hash,
                 }
-                upsert_tracked_file(mut db, rec_tracked)?
                 tracked.push(rec_tracked)
                 summary.conflicts += 1u64
                 summary.pulled += 1u64
@@ -917,8 +914,7 @@ priv fn push_single_file(
     expected_rev: u64,
     local: LocalFile,
     rename_from: Option<str>,
-    mut db: bsqlite.Database,
-    mut tracked: Vec<TrackedFile>,
+    mut tracked: Vec<TrackedFileMeta>,
     mut last_seq: u64,
     mut summary: SyncSummary,
 ) needs { std.sys.Fs, std.sys.Clock, SyncTransport, SyncCipher } fails { SyncError } {
@@ -944,7 +940,8 @@ priv fn push_single_file(
         }
         match SyncTransport.commit_revision(config.vault_id, req)? {
             .Committed(cr) => {
-                let entry: TrackedFile = TrackedFile {
+                write_base_blob(config.folder, cur_local.hash_hex, cur_local.bytes.view_of())?
+                let entry: TrackedFileMeta = TrackedFileMeta {
                     file_id: cr.file_id.clone(),
                     path: cur_local.path.clone(),
                     rev: cr.rev,
@@ -952,9 +949,8 @@ priv fn push_single_file(
                     size: cur_local.size,
                     mtime_ns: cur_local.mtime_ns,
                     deleted: false,
-                    base_content: cur_local.bytes.clone(),
+                    base_hash: cur_local.hash_hex.clone(),
                 }
-                upsert_tracked_file(mut db, entry)?
                 match find_tracked_by_id(tracked, cr.file_id) {
                     .Some(tidx) => { tracked[tidx] = entry },
                     .None => { tracked.push(entry) },
@@ -966,7 +962,7 @@ priv fn push_single_file(
                 return ()
             },
             .Conflict(conflict) => {
-                apply_remote_record(config, conflict.latest, mut db, mut tracked, mut summary)?
+                apply_remote_record(config, conflict.latest, mut tracked, mut summary)?
                 let updated_idx_opt: Option<u64> = find_tracked_by_id(tracked, file_id)
                 let .Some(tidx) = updated_idx_opt else { return () }
                 let disk_opt: Option<Vec<u8>> = read_file_rel_if_exists(config.folder, tracked[tidx].path)?
@@ -993,22 +989,20 @@ priv fn push_single_file(
 
 priv fn sync_once_inner(
     config: SyncConfig,
-    mut db: bsqlite.Database,
+    move initial_state: ClientStateFile,
 ) -> SyncSummary needs { std.sys.Fs, std.sys.Clock, SyncTransport, SyncCipher } fails { SyncError } {
-    let meta: ClientMeta = read_client_meta(mut db)?
-    let last_seq: u64 = meta.last_seq
-    let tracked: Vec<TrackedFile> = load_tracked_files(mut db)?
+    let last_seq: u64 = initial_state.meta.last_seq
+    let tracked: Vec<TrackedFileMeta> = initial_state.files
     let summary: SyncSummary = SyncSummary {}
 
     let pre_locals: Vec<LocalFile> = scan_local_files(config)?
     check_mass_delete_guard(config, tracked, pre_locals)?
 
-    // Pull phase (with pruned-cursor snapshot fallback)
     let info: VaultInfo = SyncTransport.get_info(config.vault_id)?
     if info.pruned_before_seq > last_seq {
         let snap: SnapshotResponse = SyncTransport.get_snapshot(config.vault_id)?
         for rec in snap.files {
-            apply_remote_record(config, rec, mut db, mut tracked, mut summary)?
+            apply_remote_record(config, rec, mut tracked, mut summary)?
         }
         last_seq = snap.latest_seq
     } else {
@@ -1016,7 +1010,7 @@ priv fn sync_once_inner(
         while has_more {
             let page: ChangesResponse = SyncTransport.get_changes(config.vault_id, last_seq)?
             for rec in page.changes {
-                apply_remote_record(config, rec, mut db, mut tracked, mut summary)?
+                apply_remote_record(config, rec, mut tracked, mut summary)?
                 if rec.seq > last_seq {
                     last_seq = rec.seq
                 }
@@ -1028,10 +1022,20 @@ priv fn sync_once_inner(
         }
     }
 
-    // Re-scan local folder after pull so merges and conflict copies are pushed cleanly
+    if summary.pulled > 0u64 {
+        save_client_state(config.folder, ClientStateFile {
+            meta: ClientMeta {
+                last_seq,
+                vault_id: config.vault_id.clone(),
+                device_id: config.device_id.clone(),
+                last_error: .None,
+            },
+            files: tracked.clone(),
+        })?
+    }
+
     let locals: Vec<LocalFile> = scan_local_files(config)?
 
-    // Pair pure renames (tracked live path disappeared, untracked local path has identical hash)
     let renamed_local_to_tracked: Map<str, u64> = Map.new()
     let renamed_tracked_ids: Set<str> = Set.new()
     let ti: u64 = 0u64
@@ -1059,7 +1063,7 @@ priv fn sync_once_inner(
             let old_path: str = tracked[ridx].path.clone()
             let fid: str = tracked[ridx].file_id.clone()
             let exp_rev: u64 = tracked[ridx].rev
-            push_single_file(config, fid, exp_rev, lf, .Some(old_path), mut db, mut tracked, mut last_seq, mut summary)?
+            push_single_file(config, fid, exp_rev, lf, .Some(old_path), mut tracked, mut last_seq, mut summary)?
             continue
         }
 
@@ -1069,11 +1073,10 @@ priv fn sync_once_inner(
             }
             let fid: str = tracked[tidx].file_id.clone()
             let exp_rev: u64 = tracked[tidx].rev
-            push_single_file(config, fid, exp_rev, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+            push_single_file(config, fid, exp_rev, lf, .None, mut tracked, mut last_seq, mut summary)?
             continue
         }
 
-        // Check if a deleted tracked record exists at this path (resurrection)
         let resurrected_idx: Option<u64> = .None
         let k: u64 = 0u64
         while k < tracked.len() {
@@ -1088,29 +1091,27 @@ priv fn sync_once_inner(
             .Some(didx) => {
                 let fid: str = tracked[didx].file_id.clone()
                 let exp_rev: u64 = tracked[didx].rev
-                push_single_file(config, fid, exp_rev, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+                push_single_file(config, fid, exp_rev, lf, .None, mut tracked, mut last_seq, mut summary)?
             },
             .None => {
                 id_counter += 1u64
                 let now_ns: i64 = std.sys.Clock.wall().ns
                 let fid: str = generate_file_id(config.device_id, lf.path, now_ns, id_counter)
-                push_single_file(config, fid, 0u64, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+                push_single_file(config, fid, 0u64, lf, .None, mut tracked, mut last_seq, mut summary)?
             },
         }
     }
 
-    // Push any conflict copies generated during push 409 retries
     let post_locals: Vec<LocalFile> = scan_local_files(config)?
     for lf in post_locals {
         if find_tracked_live_by_path(tracked, lf.path).is_none() {
             id_counter += 1u64
             let now_ns: i64 = std.sys.Clock.wall().ns
             let fid: str = generate_file_id(config.device_id, lf.path, now_ns, id_counter)
-            push_single_file(config, fid, 0u64, lf, .None, mut db, mut tracked, mut last_seq, mut summary)?
+            push_single_file(config, fid, 0u64, lf, .None, mut tracked, mut last_seq, mut summary)?
         }
     }
 
-    // Push local deletes
     let di: u64 = 0u64
     while di < tracked.len() {
         if !tracked[di].deleted && !renamed_tracked_ids.contains(tracked[di].file_id) {
@@ -1132,7 +1133,7 @@ priv fn sync_once_inner(
                 }
                 match SyncTransport.commit_revision(config.vault_id, req)? {
                     .Committed(cr) => {
-                        let entry: TrackedFile = TrackedFile {
+                        let entry: TrackedFileMeta = TrackedFileMeta {
                             file_id: fid,
                             path: del_path,
                             rev: cr.rev,
@@ -1140,9 +1141,8 @@ priv fn sync_once_inner(
                             size: 0u64,
                             mtime_ns: 0u64,
                             deleted: true,
-                            base_content: Vec.new(),
+                            base_hash: "",
                         }
-                        upsert_tracked_file(mut db, entry)?
                         tracked[di] = entry
                         if cr.seq == last_seq + 1u64 {
                             last_seq = cr.seq
@@ -1151,7 +1151,7 @@ priv fn sync_once_inner(
                         summary.deleted += 1u64
                     },
                     .Conflict(conflict) => {
-                        apply_remote_record(config, conflict.latest, mut db, mut tracked, mut summary)?
+                        apply_remote_record(config, conflict.latest, mut tracked, mut summary)?
                     },
                 }
             }
@@ -1159,11 +1159,14 @@ priv fn sync_once_inner(
         di += 1u64
     }
 
-    write_client_meta(mut db, ClientMeta {
-        last_seq,
-        vault_id: config.vault_id.clone(),
-        device_id: config.device_id.clone(),
-        last_error: .None,
+    save_client_state(config.folder, ClientStateFile {
+        meta: ClientMeta {
+            last_seq,
+            vault_id: config.vault_id.clone(),
+            device_id: config.device_id.clone(),
+            last_error: .None,
+        },
+        files: tracked,
     })?
 
     summary.latest_seq = last_seq
@@ -1178,19 +1181,21 @@ pub fn sync_once(config: SyncConfig) -> SyncSummary needs { std.sys.Fs, std.sys.
         e => fail SyncError.Io { detail: "ensure folder '${config.folder}': $e" }
     }
 
-    let db: bsqlite.Database = open_client_db(client_state_db_path(config.folder))?
-    defer bsqlite.Database.close(move db)
+    let initial_state: ClientStateFile = load_client_state(config.folder)?
 
     try {
-        sync_once_inner(config, mut db)?
+        sync_once_inner(config, move initial_state)?
     } catch {
         e => {
-            let meta: ClientMeta = read_client_meta(mut db) ?? ClientMeta {}
-            write_client_meta(mut db, ClientMeta {
-                last_seq: meta.last_seq,
-                vault_id: config.vault_id.clone(),
-                device_id: config.device_id.clone(),
-                last_error: .Some("$e"),
+            let st: ClientStateFile = load_client_state(config.folder) ?? ClientStateFile {}
+            save_client_state(config.folder, ClientStateFile {
+                meta: ClientMeta {
+                    last_seq: st.meta.last_seq,
+                    vault_id: config.vault_id.clone(),
+                    device_id: config.device_id.clone(),
+                    last_error: .Some("$e"),
+                },
+                files: st.files,
             }) ?? ()
             fail e
         }
@@ -1219,13 +1224,13 @@ priv fn count_conflict_files_rec(root: str, rel_prefix: str, extra_ignores: Vec<
     count
 }
 
-/// Reads the current local sync status from `<folder>/.bsync/state.db` without contacting the server.
+/// Reads the current local sync status from `<folder>/.bsync/state.json` without contacting the server.
 pub fn read_status(config: SyncConfig) -> SyncStatus needs { std.sys.Fs } {
-    let db_path: str = client_state_db_path(config.folder)
-    let has_db: bool = std.sys.Fs.exists(db_path) ?? false
+    let state_path: str = client_state_path(config.folder)
+    let has_state: bool = std.sys.Fs.exists(state_path) ?? false
     let conflicts: u64 = count_conflict_files_rec(config.folder, "", config.extra_ignores)
 
-    if !has_db {
+    if !has_state {
         return SyncStatus {
             connected: false,
             syncing: false,
@@ -1236,28 +1241,24 @@ pub fn read_status(config: SyncConfig) -> SyncStatus needs { std.sys.Fs } {
         }
     }
 
-    let db_res: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(db_path)
-    match move db_res {
+    match try load_client_state(config.folder) {
         .Err(e) => SyncStatus {
             connected: false,
             syncing: false,
             last_seq: 0u64,
             tracked_files: 0u64,
             pending_conflicts: conflicts,
-            last_error: .Some("database: $e"),
+            last_error: .Some("$e"),
         },
-        .Ok(db) => {
-            defer bsqlite.Database.close(move db)
-            db.set_busy_timeout(std.time.millis(2000))
-            let meta: ClientMeta = read_client_meta(mut db) ?? ClientMeta {}
-            let live: u64 = count_live_tracked_files(mut db) ?? 0u64
+        .Ok(st) => {
+            let live: u64 = count_live_tracked_files(st.files)
             SyncStatus {
-                connected: meta.last_error.is_none() && (meta.last_seq > 0u64 || !meta.vault_id.is_empty()),
+                connected: st.meta.last_error.is_none() && (st.meta.last_seq > 0u64 || !st.meta.vault_id.is_empty()),
                 syncing: false,
-                last_seq: meta.last_seq,
+                last_seq: st.meta.last_seq,
                 tracked_files: live,
                 pending_conflicts: conflicts,
-                last_error: meta.last_error,
+                last_error: st.meta.last_error,
             }
         },
     }

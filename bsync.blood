@@ -1,7 +1,7 @@
 namespace bsync
 
 /// Returns the current `bsync` package version.
-pub fn version() -> str { "0.1.0" }
+pub fn version() -> str { "0.2.0" }
 
 /// Returns the default config file path for `folder` (`<folder>/.bsync/config.json`).
 pub fn default_config_path(folder: str) -> str {

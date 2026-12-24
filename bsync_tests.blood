@@ -151,7 +151,8 @@ test "should_ignore covers built-in patterns and extra ignores" {
     assert should_ignore(".git/HEAD", [])
     assert should_ignore("sub/.git/config", [])
     assert should_ignore(".blood/cache.db", [])
-    assert should_ignore(".bsync/state.db", [])
+    assert should_ignore(".bsync/state.json", [])
+    assert should_ignore(".bsync/bases/abcdef", [])
     assert should_ignore(".obsidian/workspace.json", [])
     assert should_ignore(".obsidian/workspace-mobile.json", [])
     assert should_ignore(".fieldnotes/mcp-oauth.json", [])
@@ -256,40 +257,55 @@ test "protocol blake3, base64, and json roundtrips" {
     assert std.json.decode<SyncSummary>(std.json.encode(summary))? == summary
 }
 
-test "sqlite client and server state persistence and CAS conflict" {
+test "flat-file client and server state persistence, content-addressed blobs, vault validation, and CAS conflict" {
     provide { std.sys.MemFs() } {
-        let client_path: str = "/client/.bsync/state.db"
+        let client_folder: str = "/client"
         let base_bytes: Vec<u8> = std.bytes.of_str("base text")
-        {
-            let db: bsqlite.Database = open_client_db(client_path)?
-            defer bsqlite.Database.close(move db)
-            write_client_meta(mut db, ClientMeta { last_seq: 7u64, vault_id: "v1", device_id: "devA", last_error: .None })?
-            upsert_tracked_file(mut db, TrackedFile {
-                file_id: "f1",
-                path: "a.md",
-                rev: 2u64,
-                hash_hex: blake3_hex(base_bytes.view_of()),
-                size: base_bytes.len(),
-                mtime_ns: 100u64,
-                deleted: false,
-                base_content: base_bytes.clone(),
-            })?
-        }
+        let base_hash: str = blake3_hex(base_bytes.view_of())
+        write_base_blob(client_folder, base_hash, base_bytes.view_of())?
+        // Idempotent second write skips rewrite cleanly
+        write_base_blob(client_folder, base_hash, base_bytes.view_of())?
+        assert std.sys.Fs.exists("/client/.bsync/bases/$base_hash")?
 
-        let db2: bsqlite.Database = open_client_db(client_path)?
-        defer bsqlite.Database.close(move db2)
-        let meta: ClientMeta = read_client_meta(mut db2)?
-        assert meta.last_seq == 7u64
-        assert meta.vault_id == "v1"
-        assert meta.device_id == "devA"
-        let files: Vec<TrackedFile> = load_tracked_files(mut db2)?
-        assert files.len() == 1u64
-        assert files[0u64].file_id == "f1"
-        assert files[0u64].base_content == base_bytes
+        save_client_state(client_folder, ClientStateFile {
+            meta: ClientMeta { last_seq: 7u64, vault_id: "v1", device_id: "devA", last_error: .None },
+            files: [
+                TrackedFileMeta {
+                    file_id: "f1",
+                    path: "a.md",
+                    rev: 2u64,
+                    hash_hex: base_hash.clone(),
+                    size: base_bytes.len(),
+                    mtime_ns: 100u64,
+                    deleted: false,
+                    base_hash: base_hash.clone(),
+                },
+            ],
+        })?
 
-        // Server DB CAS test
-        let srv_db: bsqlite.Database = open_server_db("/server/server.db")?
-        defer bsqlite.Database.close(move srv_db)
+        assert std.sys.Fs.exists("/client/.bsync/state.json")?
+        let loaded: ClientStateFile = load_client_state(client_folder)?
+        assert loaded.meta.last_seq == 7u64
+        assert loaded.meta.vault_id == "v1"
+        assert loaded.meta.device_id == "devA"
+        assert loaded.files.len() == 1u64
+        assert loaded.files[0u64].file_id == "f1"
+        assert loaded.files[0u64].base_hash == base_hash
+        assert read_base_blob(client_folder, loaded.files[0u64].base_hash)? == base_bytes
+
+        // Reject unsafe vault IDs and blob hashes to prevent path traversal
+        assert is_valid_vault_id("vault_01-main")
+        assert !is_valid_vault_id("")
+        assert !is_valid_vault_id("../escape")
+        assert !is_valid_vault_id("a/b")
+        assert !is_valid_vault_id("..")
+        let bad_vault: Result<VaultInfo, SyncError> = try server_get_vault_info("/server", "../escape")
+        assert bad_vault.is_err()
+        let bad_hash: Result<Option<Vec<u8>>, SyncError> = try server_get_blob("/server", "v1", "../../etc/passwd")
+        assert bad_hash.is_err()
+
+        // Server flat-file CAS test
+        let data_dir: str = "/server"
         let body: Vec<u8> = std.bytes.of_str("v1 content")
         let h1: str = blake3_hex(body.view_of())
         let req1: CommitRequest = CommitRequest {
@@ -304,13 +320,25 @@ test "sqlite client and server state persistence and CAS conflict" {
             rename_from: .None,
             content_b64: base64_encode(body.view_of()),
         }
-        let c1: CommitOutcome = server_commit_revision(mut srv_db, "v1", req1, 1000i64)?
+        let c1: CommitOutcome = server_commit_revision(data_dir, "v1", req1, 1000i64)?
         assert c1 == CommitOutcome.Committed(CommitResponse { seq: 1u64, file_id: "f1", rev: 1u64 })
+        assert std.sys.Fs.exists("/server/vaults/v1/meta.json")?
+        assert std.sys.Fs.exists("/server/vaults/v1/revisions.jsonl")?
+        let prefix: str = h1[0u64..2u64].clone()
+        assert std.sys.Fs.exists("/server/blobs/$prefix/$h1")?
 
-        let c2: CommitOutcome = server_commit_revision(mut srv_db, "v1", req1, 1001i64)?
+        let c2: CommitOutcome = server_commit_revision(data_dir, "v1", req1, 1001i64)?
         assert c2 is .Conflict(_)
-        let got_blob: Option<Vec<u8>> = server_get_blob(mut srv_db, "v1", h1)?
+        let got_blob: Option<Vec<u8>> = server_get_blob(data_dir, "v1", h1)?
         assert got_blob == .Some(body)
+
+        let info: VaultInfo = server_get_vault_info(data_dir, "v1")?
+        assert info.latest_seq == 1u64
+        let changes: ChangesResponse = server_get_changes(data_dir, "v1", 0u64, 10u64)?
+        assert changes.changes.len() == 1u64
+        assert !changes.has_more
+        let snap: SnapshotResponse = server_get_snapshot(data_dir, "v1")?
+        assert snap.files.len() == 1u64
     }
 }
 
@@ -610,11 +638,13 @@ test "HTTP server app and HttpTransport full sync over http.Call.Loopback" {
         let wrong_tok: http.Response = http.call(.Get, "/v1/vaults/v1/info", "Authorization: Bearer nope\r\n")
         assert wrong_tok.status == 401u16
 
-        // Invalid blob hash rejected with 400
+        // Invalid blob hash and invalid vault_id rejected with 400
         let bad_blob: http.Response = http.call(.Get, "/v1/vaults/v1/blobs/not-hex", "Authorization: Bearer s3cr3t\r\n")
         assert bad_blob.status == 400u16
+        let bad_vault: http.Response = http.call(.Get, "/v1/vaults/bad.vault/info", "Authorization: Bearer s3cr3t\r\n")
+        assert bad_vault.status == 400u16
 
-        // Full two-device sync over HttpTransport + http.Call.Loopback + SyncServerApp + bsqlite!
+        // Full two-device sync over HttpTransport + http.Call.Loopback + SyncServerApp flat-file storage!
         let cfg_a: SyncConfig = SyncConfig {
             folder: "/httpA",
             server_url: "http://local",

@@ -45,7 +45,7 @@ priv fn sync_error_response(e: SyncError) -> http.Response {
     }
 }
 
-/// HTTP application layer implementing the bsync v1 REST protocol backed by `bsqlite`.
+/// HTTP application layer implementing the bsync v1 REST protocol backed by flat-file JSON/JSONL and content-addressed blobs.
 ///
 /// Routes:
 /// - `GET /v1/health`
@@ -80,18 +80,14 @@ pub layer SyncServerApp(data_dir: str, bearer_token: Option<str>): http.App need
         let .Some(vault_id) = req.param(0u64) else {
             return http.Response.error_json(400u16, "bad_request", "missing vault_id")
         }
-
-        let db_res: Result<bsqlite.Database, SyncError> = try open_server_db(server_state_db_path(data_dir))
-        let db: bsqlite.Database = match move db_res {
-            .Ok(d) => d,
-            .Err(e) => return sync_error_response(e),
+        if !is_valid_vault_id(vault_id) {
+            return http.Response.error_json(400u16, "invalid_vault_id", "vault_id must contain only ASCII alphanumeric, '-', or '_'")
         }
-        defer bsqlite.Database.close(move db)
 
         match req.route_id {
             1u32 => {
                 try {
-                    let info: VaultInfo = server_get_vault_info(mut db, vault_id)?
+                    let info: VaultInfo = server_get_vault_info(data_dir, vault_id)?
                     http.Response.json(200u16, info)
                 } catch {
                     e => sync_error_response(e)
@@ -101,7 +97,7 @@ pub layer SyncServerApp(data_dir: str, bearer_token: Option<str>): http.App need
                 let since: u64 = parse_query_u64(req.query(), "since")
                 let limit: u64 = parse_query_u64(req.query(), "limit")
                 try {
-                    let changes: ChangesResponse = server_get_changes(mut db, vault_id, since, limit)?
+                    let changes: ChangesResponse = server_get_changes(data_dir, vault_id, since, limit)?
                     http.Response.json(200u16, changes)
                 } catch {
                     e => sync_error_response(e)
@@ -109,7 +105,7 @@ pub layer SyncServerApp(data_dir: str, bearer_token: Option<str>): http.App need
             },
             3u32 => {
                 try {
-                    let snap: SnapshotResponse = server_get_snapshot(mut db, vault_id)?
+                    let snap: SnapshotResponse = server_get_snapshot(data_dir, vault_id)?
                     http.Response.json(200u16, snap)
                 } catch {
                     e => sync_error_response(e)
@@ -129,7 +125,7 @@ pub layer SyncServerApp(data_dir: str, bearer_token: Option<str>): http.App need
                 }
                 let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
                 try {
-                    match server_commit_revision(mut db, vault_id, commit_req, now_s)? {
+                    match server_commit_revision(data_dir, vault_id, commit_req, now_s)? {
                         .Committed(resp) => http.Response.json(200u16, resp),
                         .Conflict(conflict) => http.Response.json(409u16, conflict),
                     }
@@ -145,7 +141,7 @@ pub layer SyncServerApp(data_dir: str, bearer_token: Option<str>): http.App need
                     return http.Response.error_json(400u16, "invalid_hash", "blob hash must be 64 hex chars")
                 }
                 try {
-                    match server_get_blob(mut db, vault_id, hash_hex)? {
+                    match server_get_blob(data_dir, vault_id, hash_hex)? {
                         .Some(bytes) => http.Response.bytes(200u16, move bytes).with_content_type("application/octet-stream"),
                         .None => http.Response.error_json(404u16, "not_found", "blob not found"),
                     }
@@ -161,7 +157,7 @@ pub layer SyncServerApp(data_dir: str, bearer_token: Option<str>): http.App need
                     return http.Response.error_json(400u16, "invalid_hash", "blob hash must be 64 hex chars")
                 }
                 try {
-                    server_put_blob(mut db, vault_id, hash_hex, req.body_bytes())?
+                    server_put_blob(data_dir, vault_id, hash_hex, req.body_bytes())?
                     http.Response.json(200u16, BlobOkResponse { ok: true })
                 } catch {
                     e => sync_error_response(e)
@@ -200,7 +196,7 @@ priv fn parse_bind_addr(bind: str) -> (u32, u16) fails { SyncError } {
 }
 
 /// Runs the bsync HTTP server on `bind` (e.g. `127.0.0.1:8787` or `0.0.0.0:8787`), storing
-/// SQLite state and blobs inside `data_dir` and optionally requiring `bearer_token`.
+/// flat-file vault state and content-addressed blobs inside `data_dir` and optionally requiring `bearer_token`.
 pub fn serve(
     bind: str,
     data_dir: str,
