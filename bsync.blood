@@ -1,7 +1,7 @@
 namespace bsync
 
 /// Returns the current `bsync` package version.
-pub fn version() -> str { "0.2.0" }
+pub fn version() -> str { "0.2.1" }
 
 /// Returns the default config file path for `folder` (`<folder>/.bsync/config.json`).
 pub fn default_config_path(folder: str) -> str {
@@ -260,11 +260,4 @@ pub fn run_cli(
     std.sys.Stdio.eprintln("bsync: unknown command '$cmd'")
     print_usage()
     2u8
-}
-
-/// CLI entrypoint for the standalone `bsync` binary.
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        run_cli(std.os.args())
-    }
 }

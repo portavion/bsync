@@ -1,0 +1,17 @@
+Package {
+    name: "bsync.cli"
+    version: "0.2.1"
+    toolchain: "0.0.22"
+    entry: "bsync.cli.main"
+    deps: [
+        Dep { name: "bsync", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["bsync", "watch"], caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Grant { via: ["bsync", "watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+        Grant { via: ["bsync", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bsync", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["bsync", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["bsync", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

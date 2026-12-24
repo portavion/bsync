@@ -19,7 +19,7 @@ Standalone, publishable Blood folder auto-sync package for syncing directories a
 Add via Git tag:
 
 ```sh
-blood pkg add github:portavion/bsync@v0.2.0 \
+blood pkg add github:portavion/bsync@v0.2.1 \
   --caps Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio \
   --allow-ffi
 ```
@@ -33,7 +33,7 @@ Package {
     deps: [
         Dep {
             name: "bsync"
-            source: .Git { url: "https://github.com/portavion/bsync.git", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/portavion/bsync.git", tag: "v0.2.1" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
