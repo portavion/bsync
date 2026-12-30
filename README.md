@@ -19,7 +19,7 @@ Standalone, publishable Blood folder auto-sync package for syncing directories a
 Add via Git tag:
 
 ```sh
-blood pkg add github:portavion/bsync@v0.2.1 \
+blood pkg add github:portavion/bsync@v0.3.0 \
   --caps Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio \
   --allow-ffi
 ```
@@ -33,7 +33,7 @@ Package {
     deps: [
         Dep {
             name: "bsync"
-            source: .Git { url: "https://github.com/portavion/bsync.git", tag: "v0.2.1" }
+            source: .Git { url: "https://github.com/portavion/bsync.git", tag: "v0.3.0" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
@@ -94,7 +94,7 @@ This writes `~/Notes/.bsync/config.json`.
 
 All `/v1/vaults/*` endpoints accept `Authorization: Bearer <token>` when the server is configured with a token:
 
-- `GET /v1/health` — liveness probe (`{"status":"ok","version":"0.2.0"}`)
+- `GET /v1/health` — liveness probe (`{"status":"ok","version":"0.3.0"}`)
 - `GET /v1/vaults/{vault_id}/info` — `VaultInfo` (`latest_seq`, `pruned_before_seq`)
 - `GET /v1/vaults/{vault_id}/changes?since=<seq>&limit=<n>` — `ChangesResponse`
 - `GET /v1/vaults/{vault_id}/snapshot` — `SnapshotResponse` (latest live revision of each file)
